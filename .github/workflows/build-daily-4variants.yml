@@ -501,7 +501,7 @@ jobs:
           while :; do
             TAG="${PREFIX}$(printf '%02d' "$n")"
             grep -qxF "$TAG" tags.txt && { n=$((n+1)); continue; }
-            gh release view "$TAG" >/dev/null 2>&1 && { n=$((n+1)); continue; }
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && { n=$((n+1)); continue; }
             break
           done
           echo "创建 Release: $TAG"
@@ -519,7 +519,7 @@ jobs:
             echo "| 文件 | 大小 |"; echo "| --- | --- |"
             for f in $(find release-assets -type f | sort); do echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"; done
           } > release_body.md
-          gh release create "$TAG" release-assets/* --title "$TAG (每日四版本 OC/honk/all/none)" --notes-file release_body.md
+          gh release create "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --title "$TAG (每日四版本 OC/honk/all/none)" --notes-file release_body.md
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
   # ---------- 5. 汇总通知 ----------
