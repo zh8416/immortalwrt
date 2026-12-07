@@ -4,7 +4,8 @@ name: 2 - 每日四版本编译（OC / honk / all / none）
 #   1) 先合并上游 VIKINGYFY/immortalwrt:owrt 中不冲突的部分；
 #   2) 若合并存在冲突 -> 整体放弃、不 push、当日不编译；
 #   3) 无冲突 -> 用 all.config 基底，四版本(OC/honk/all/none) × 四机型全量编译；
-#   4) 产物只上传 artifacts（不发 release），文件名/artifact 名带版本标签。
+#   4) 产物上传 artifacts 并自动发布 GitHub Release（四版本合并为一个 release），文件名带版本标签。
+#   注：原手动工作流 build-all-new.yml 不发 release；本定时工作流负责发。
 on:
   schedule:
     - cron: '0 19 * * *'   # UTC 19:00 = 北京时间次日 03:00
@@ -197,38 +198,14 @@ jobs:
           restore-keys: |
             openwrt-dl-${{ github.ref_name }}-
 
-      # ccache 按 target 共享：4 版本 × 3 target = 12 job 只写 3 套缓存，
-      # 避免 key 带 variant 造成 12 份近 1GB 缓存撑爆 10GB 上限；
-      # ccache 内容寻址，不同 variant 的编译产物可安全复用。
-      - name: Cache ccache (shared per target)
+      - name: Cache ccache
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: openwrt-ccache-${{ matrix.target }}-${{ github.ref_name }}-${{ github.sha }}
+          key: openwrt-ccache-${{ matrix.variant }}-${{ matrix.target }}-${{ github.ref_name }}-${{ github.sha }}
           restore-keys: |
+            openwrt-ccache-${{ matrix.variant }}-${{ matrix.target }}-${{ github.ref_name }}-
             openwrt-ccache-${{ matrix.target }}-${{ github.ref_name }}-
-
-      # toolchain / host 工具三 target 同为 aarch64_cortex-a53，全局共用一套。
-      # 恢复后 touch stamp，让 make 认为工具链已构建，跳过最耗时的 toolchain 阶段。
-      - name: Cache toolchain (shared across all targets)
-        id: cache-toolchain
-        uses: actions/cache@v4
-        with:
-          path: |
-            staging_dir/host*
-            staging_dir/tool*
-          key: openwrt-toolchain-${{ github.ref_name }}-${{ github.sha }}
-          restore-keys: |
-            openwrt-toolchain-${{ github.ref_name }}-
-
-      - name: Prepare restored toolchain cache
-        if: ${{ steps.cache-toolchain.outputs.cache-matched-key != '' }}
-        run: |
-          find staging_dir -type d -name stamp -not -path '*target*' | while read -r d; do
-            find "$d" -type f -exec touch {} +
-          done
-          mkdir -p tmp && echo "1" > tmp/.build
-          echo "toolchain cache restored; stamps touched"
 
       - name: Free disk space
         run: |
@@ -487,9 +464,67 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # ---------- 4. 汇总通知（不创建 release） ----------
-  notify:
+  # ---------- 4. 汇总产物，创建 Release（仅本定时工作流发布） ----------
+  release:
     needs: [sync, resolve, build]
+    if: ${{ needs.sync.outputs.can_build == 'true' && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all variant artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: daily-*
+          merge-multiple: true
+
+      - name: Verify assets
+        id: assets
+        run: |
+          set -euo pipefail
+          COUNT=$(find release-assets -type f | wc -l)
+          echo "count=$COUNT"
+          [ "$COUNT" -gt 0 ] || { echo "::error::无产物可发布"; exit 1; }
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          ls -lh release-assets
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEV_LABEL: ${{ needs.resolve.outputs.devices_label }}
+        run: |
+          set -euo pipefail
+          DATE=$(TZ=Asia/Shanghai date +%Y.%m.%d)
+          PREFIX="v${DATE}."
+          gh api --paginate -H "Accept: application/vnd.github+json" \
+            "repos/${GITHUB_REPOSITORY}/tags?per_page=100" --jq '.[].name' > tags.txt 2>/dev/null || : > tags.txt
+          n=1
+          while :; do
+            TAG="${PREFIX}$(printf '%02d' "$n")"
+            grep -qxF "$TAG" tags.txt && { n=$((n+1)); continue; }
+            gh release view "$TAG" >/dev/null 2>&1 && { n=$((n+1)); continue; }
+            break
+          done
+          echo "创建 Release: $TAG"
+          {
+            echo "### 每日四版本固件（OC / honk / all / none）"
+            echo ""
+            echo "- 配置文件：\`all.config\`"
+            echo "- 内置软件包：OC=openclash；honk=honk；all=openclash + honk + adguardhome；none=无额外包"
+            echo "- 机型：${DEV_LABEL}"
+            echo "- 源码：\`${GITHUB_REPOSITORY}\` @ \`${GITHUB_SHA}\`（分支 \`${GITHUB_REF_NAME}\`）"
+            echo "- 发布日期（北京时间）：$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')"
+            echo "- 构建记录：[#${GITHUB_RUN_NUMBER}](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+            echo ""
+            echo "### 附件（$(find release-assets -type f | wc -l) 个）"
+            echo "| 文件 | 大小 |"; echo "| --- | --- |"
+            for f in $(find release-assets -type f | sort); do echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"; done
+          } > release_body.md
+          gh release create "$TAG" release-assets/* --title "$TAG (每日四版本 OC/honk/all/none)" --notes-file release_body.md
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  # ---------- 5. 汇总通知 ----------
+  notify:
+    needs: [sync, resolve, build, release]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -500,8 +535,9 @@ jobs:
             echo ""
             echo "- 上游合并：${{ needs.sync.outputs.result }}"
             echo "- 编译结果：${{ needs.build.result }}"
+            echo "- Release 发布：${{ needs.release.result }}"
             echo "- 机型：${{ needs.resolve.outputs.devices_label }}"
-            echo "- 产物：**仅 artifacts**（artifact 名 daily-<版本>-<target>，文件名含版本标签）"
+            echo "- 产物：artifacts + **GitHub Release**（四版本合并为一个 release）"
             echo "- 构建记录：[#${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
           } >> "$GITHUB_STEP_SUMMARY"
 
