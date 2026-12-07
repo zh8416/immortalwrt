@@ -197,14 +197,38 @@ jobs:
           restore-keys: |
             openwrt-dl-${{ github.ref_name }}-
 
-      - name: Cache ccache
+      # ccache 按 target 共享：4 版本 × 3 target = 12 job 只写 3 套缓存，
+      # 避免 key 带 variant 造成 12 份近 1GB 缓存撑爆 10GB 上限；
+      # ccache 内容寻址，不同 variant 的编译产物可安全复用。
+      - name: Cache ccache (shared per target)
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: openwrt-ccache-${{ matrix.variant }}-${{ matrix.target }}-${{ github.ref_name }}-${{ github.sha }}
+          key: openwrt-ccache-${{ matrix.target }}-${{ github.ref_name }}-${{ github.sha }}
           restore-keys: |
-            openwrt-ccache-${{ matrix.variant }}-${{ matrix.target }}-${{ github.ref_name }}-
             openwrt-ccache-${{ matrix.target }}-${{ github.ref_name }}-
+
+      # toolchain / host 工具三 target 同为 aarch64_cortex-a53，全局共用一套。
+      # 恢复后 touch stamp，让 make 认为工具链已构建，跳过最耗时的 toolchain 阶段。
+      - name: Cache toolchain (shared across all targets)
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            staging_dir/host*
+            staging_dir/tool*
+          key: openwrt-toolchain-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            openwrt-toolchain-${{ github.ref_name }}-
+
+      - name: Prepare restored toolchain cache
+        if: ${{ steps.cache-toolchain.outputs.cache-matched-key != '' }}
+        run: |
+          find staging_dir -type d -name stamp -not -path '*target*' | while read -r d; do
+            find "$d" -type f -exec touch {} +
+          done
+          mkdir -p tmp && echo "1" > tmp/.build
+          echo "toolchain cache restored; stamps touched"
 
       - name: Free disk space
         run: |
