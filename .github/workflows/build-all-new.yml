@@ -433,129 +433,133 @@ jobs:
           path: release-assets/*
           retention-days: 3
 
-  # ---------- 3. 汇总产物，创建 Release，推送结果 ----------
-  release:
-    needs: [resolve, build]
-    if: ${{ always() && needs.resolve.result == 'success' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Record start time
-        id: start_time
-        run: echo "start_ts=$(date +%s)" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout source code
-        uses: actions/checkout@v4
-
-      - name: Download build outputs
-        run: |
-          mkdir -p release-assets
-          for t in $(echo '${{ needs.resolve.outputs.matrix }}' | python3 -c 'import json,sys; print(" ".join(x["target"] for x in json.load(sys.stdin)["include"]))'); do
-            echo "下载 build-$t"
-          done
-
-      - name: Collect all assets
-        uses: actions/download-artifact@v4
-        with:
-          path: .
-          merge-multiple: false
-
-      - name: Flatten assets
-        run: |
-          set -euo pipefail
-          find build-* -maxdepth 1 -type f -exec cp {} release-assets/ \; 2>/dev/null || true
-          echo "汇总附件 $(find release-assets -maxdepth 1 -type f | wc -l) 个："
-          ls -lh release-assets
-
-      - name: Create GitHub Release
-        id: release
-        if: ${{ needs.build.result == 'success' }}
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-        run: |
-          set -euo pipefail
-          DATE=$(TZ=Asia/Shanghai date +%Y.%m.%d)
-          PREFIX="v${DATE}."
-          gh api --paginate -H "Accept: application/vnd.github+json" \
-            "repos/${GITHUB_REPOSITORY}/tags?per_page=100" --jq '.[].name' > tags.txt 2>/dev/null || : > tags.txt
-          n=1
-          while :; do
-            TAG="${PREFIX}$(printf '%02d' "$n")"
-            grep -qxF "$TAG" tags.txt && { n=$((n+1)); continue; }
-            gh release view "$TAG" >/dev/null 2>&1 && { n=$((n+1)); continue; }
-            break
-          done
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          {
-            echo "### 固件：${{ needs.resolve.outputs.devices_label }}"
-            echo ""
-            echo "- 配置文件：\`${{ needs.resolve.outputs.config_file }}\`"
-            echo "- 额外软件包：$(if [ -n '${{ github.event.inputs.extra_packages }}' ]; then printf '%s' '${{ github.event.inputs.extra_packages }}' | sed 's/  */、/g'; else echo 无; fi)"
-            echo "- 源码：\`${GITHUB_REPOSITORY}\` @ \`${GITHUB_SHA}\`（分支 \`${GITHUB_REF_NAME}\`）"
-            echo "- 编译时间（北京时间）：$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')"
-            echo "- 构建记录：[#${GITHUB_RUN_NUMBER}](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
-            echo ""
-            echo "### 附件（$(ls release-assets | wc -l) 个）"
-            echo "| 文件 | 大小 |"; echo "| --- | --- |"
-            for f in release-assets/*; do echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"; done
-          } > release_body.md
-          gh release create "$TAG" release-assets/* --title "$TAG (${{ needs.resolve.outputs.devices_label }})" --notes-file release_body.md
-
-      - name: PushPlus result notification
-        if: always()
-        env:
-          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
-          START_TS: ${{ steps.start_time.outputs.start_ts }}
-          BUILD_RESULT: ${{ needs.build.result }}
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
-          DEV_LABEL: ${{ needs.resolve.outputs.devices_label }}
-          CONFIG_FILE: ${{ needs.resolve.outputs.config_file }}
-          INPUT_EXTRA_PACKS: ${{ github.event.inputs.extra_packages }}
-        run: |
-          set +e
-          [ -z "${PUSHPLUS_TOKEN:-}" ] && { echo "::warning::PUSHPLUS_TOKEN 未配置，跳过"; exit 0; }
-          case "${BUILD_RESULT:-}" in
-            success) ST="成功"; COLOR="green" ;;
-            failure) ST="失败"; COLOR="red" ;;
-            cancelled) ST="已取消"; COLOR="#e67e22" ;;
-            *) ST="${BUILD_RESULT:-未知}"; COLOR="#555" ;;
-          esac
-          START_TS="${START_TS:-}"
-          if [ -n "$START_TS" ]; then
-            D=$(( $(date +%s) - START_TS )); [ "$D" -lt 0 ] && D=0
-            DUR=$(printf '%02d:%02d:%02d' $((D/3600)) $(((D%3600)/60)) $((D%60)))
-          else DUR="未知"; fi
-          RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          REL="${RELEASE_TAG:-未创建}"
-          EXTRA="${INPUT_EXTRA_PACKS:-无}"
-          python3 - "$ST" "$COLOR" "$DUR" "$DEV_LABEL" "$CONFIG_FILE" "$EXTRA" "$REL" "$RUN_URL" <<'PYEOF' > payload.json
-          import json,sys,html
-          st,color,dur,label,cfg,extra,rel,url=sys.argv[1:9]
-          rows=[("工作流","Build ImmortalWrt (new)"),("状态",f'<span style="color:{color}">{html.escape(st)}</span>'),
-                ("用时",dur),("机型",html.escape(label)),("配置",html.escape(cfg)),
-                ("额外软件包",html.escape(extra)),("Release",html.escape(rel)),
-                ("运行链接",f'<a href="{html.escape(url)}">查看日志</a>')]
-          body="<table border=1 cellpadding=6 cellspacing=0>"+"".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k,v in rows)+"</table>"
-          print(json.dumps({"token":"","title":f"{st} | Build ImmortalWrt (new) | {label}",
-                            "content":body,"template":"html"},ensure_ascii=False))
-          PYEOF
-          python3 - "payload.json" "$PUSHPLUS_TOKEN" <<'PYEOF' > payload2.json
-          import json,sys
-          d=json.load(open(sys.argv[1])); d["token"]=sys.argv[2]
-          print(json.dumps(d,ensure_ascii=False))
-          PYEOF
-          curl -sS -X POST "https://www.pushplus.plus/send" -H "Content-Type: application/json" \
-            --data-binary @payload2.json | head -c 200
-
-      - name: Write Job Summary
-        if: always()
-        run: |
-          {
-            echo "## Build ImmortalWrt (new)"
-            echo ""
-            echo "- 机型：${{ needs.resolve.outputs.devices_label }}"
-            echo "- 配置文件：${{ needs.resolve.outputs.config_file }}"
-            echo "- 额外软件包：$(if [ -n '${{ github.event.inputs.extra_packages }}' ]; then printf '%s' '${{ github.event.inputs.extra_packages }}' | sed 's/  */、/g'; else echo 无; fi)"
-            echo "- 构建结果：${{ needs.build.result }}"
-            echo "- Release：${{ steps.release.outputs.tag }}"
-            echo "- 构建记录：[#${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
-          } >> "$GITHUB_STEP_SUMMARY"
+  # ---------- 3. [已注释] 发布 Release：暂改为仅 artifacts 下载 ----------
+  # 发布 release 部分已按用户要求注释掉（2026-12-07）。
+  # 产物仍由 build job 的 actions/upload-artifact 提供，可在 Actions 页面下载。
+  # 需要恢复发布时，取消下面整段的注释即可（原内容完整保留）。
+#   # ---------- 3. 汇总产物，创建 Release，推送结果 ----------
+#   release:
+#     needs: [resolve, build]
+#     if: ${{ always() && needs.resolve.result == 'success' }}
+#     runs-on: ubuntu-latest
+#     steps:
+#       - name: Record start time
+#         id: start_time
+#         run: echo "start_ts=$(date +%s)" >> "$GITHUB_OUTPUT"
+#
+#       - name: Checkout source code
+#         uses: actions/checkout@v4
+#
+#       - name: Download build outputs
+#         run: |
+#           mkdir -p release-assets
+#           for t in $(echo '${{ needs.resolve.outputs.matrix }}' | python3 -c 'import json,sys; print(" ".join(x["target"] for x in json.load(sys.stdin)["include"]))'); do
+#             echo "下载 build-$t"
+#           done
+#
+#       - name: Collect all assets
+#         uses: actions/download-artifact@v4
+#         with:
+#           path: .
+#           merge-multiple: false
+#
+#       - name: Flatten assets
+#         run: |
+#           set -euo pipefail
+#           find build-* -maxdepth 1 -type f -exec cp {} release-assets/ \; 2>/dev/null || true
+#           echo "汇总附件 $(find release-assets -maxdepth 1 -type f | wc -l) 个："
+#           ls -lh release-assets
+#
+#       - name: Create GitHub Release
+#         id: release
+#         if: ${{ needs.build.result == 'success' }}
+#         env:
+#           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+#         run: |
+#           set -euo pipefail
+#           DATE=$(TZ=Asia/Shanghai date +%Y.%m.%d)
+#           PREFIX="v${DATE}."
+#           gh api --paginate -H "Accept: application/vnd.github+json" \
+#             "repos/${GITHUB_REPOSITORY}/tags?per_page=100" --jq '.[].name' > tags.txt 2>/dev/null || : > tags.txt
+#           n=1
+#           while :; do
+#             TAG="${PREFIX}$(printf '%02d' "$n")"
+#             grep -qxF "$TAG" tags.txt && { n=$((n+1)); continue; }
+#             gh release view "$TAG" >/dev/null 2>&1 && { n=$((n+1)); continue; }
+#             break
+#           done
+#           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+#           {
+#             echo "### 固件：${{ needs.resolve.outputs.devices_label }}"
+#             echo ""
+#             echo "- 配置文件：\`${{ needs.resolve.outputs.config_file }}\`"
+#             echo "- 额外软件包：$(if [ -n '${{ github.event.inputs.extra_packages }}' ]; then printf '%s' '${{ github.event.inputs.extra_packages }}' | sed 's/  */、/g'; else echo 无; fi)"
+#             echo "- 源码：\`${GITHUB_REPOSITORY}\` @ \`${GITHUB_SHA}\`（分支 \`${GITHUB_REF_NAME}\`）"
+#             echo "- 编译时间（北京时间）：$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')"
+#             echo "- 构建记录：[#${GITHUB_RUN_NUMBER}](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+#             echo ""
+#             echo "### 附件（$(ls release-assets | wc -l) 个）"
+#             echo "| 文件 | 大小 |"; echo "| --- | --- |"
+#             for f in release-assets/*; do echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"; done
+#           } > release_body.md
+#           gh release create "$TAG" release-assets/* --title "$TAG (${{ needs.resolve.outputs.devices_label }})" --notes-file release_body.md
+#
+#       - name: PushPlus result notification
+#         if: always()
+#         env:
+#           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+#           START_TS: ${{ steps.start_time.outputs.start_ts }}
+#           BUILD_RESULT: ${{ needs.build.result }}
+#           RELEASE_TAG: ${{ steps.release.outputs.tag }}
+#           DEV_LABEL: ${{ needs.resolve.outputs.devices_label }}
+#           CONFIG_FILE: ${{ needs.resolve.outputs.config_file }}
+#           INPUT_EXTRA_PACKS: ${{ github.event.inputs.extra_packages }}
+#         run: |
+#           set +e
+#           [ -z "${PUSHPLUS_TOKEN:-}" ] && { echo "::warning::PUSHPLUS_TOKEN 未配置，跳过"; exit 0; }
+#           case "${BUILD_RESULT:-}" in
+#             success) ST="成功"; COLOR="green" ;;
+#             failure) ST="失败"; COLOR="red" ;;
+#             cancelled) ST="已取消"; COLOR="#e67e22" ;;
+#             *) ST="${BUILD_RESULT:-未知}"; COLOR="#555" ;;
+#           esac
+#           START_TS="${START_TS:-}"
+#           if [ -n "$START_TS" ]; then
+#             D=$(( $(date +%s) - START_TS )); [ "$D" -lt 0 ] && D=0
+#             DUR=$(printf '%02d:%02d:%02d' $((D/3600)) $(((D%3600)/60)) $((D%60)))
+#           else DUR="未知"; fi
+#           RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+#           REL="${RELEASE_TAG:-未创建}"
+#           EXTRA="${INPUT_EXTRA_PACKS:-无}"
+#           python3 - "$ST" "$COLOR" "$DUR" "$DEV_LABEL" "$CONFIG_FILE" "$EXTRA" "$REL" "$RUN_URL" <<'PYEOF' > payload.json
+#           import json,sys,html
+#           st,color,dur,label,cfg,extra,rel,url=sys.argv[1:9]
+#           rows=[("工作流","Build ImmortalWrt (new)"),("状态",f'<span style="color:{color}">{html.escape(st)}</span>'),
+#                 ("用时",dur),("机型",html.escape(label)),("配置",html.escape(cfg)),
+#                 ("额外软件包",html.escape(extra)),("Release",html.escape(rel)),
+#                 ("运行链接",f'<a href="{html.escape(url)}">查看日志</a>')]
+#           body="<table border=1 cellpadding=6 cellspacing=0>"+"".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k,v in rows)+"</table>"
+#           print(json.dumps({"token":"","title":f"{st} | Build ImmortalWrt (new) | {label}",
+#                             "content":body,"template":"html"},ensure_ascii=False))
+#           PYEOF
+#           python3 - "payload.json" "$PUSHPLUS_TOKEN" <<'PYEOF' > payload2.json
+#           import json,sys
+#           d=json.load(open(sys.argv[1])); d["token"]=sys.argv[2]
+#           print(json.dumps(d,ensure_ascii=False))
+#           PYEOF
+#           curl -sS -X POST "https://www.pushplus.plus/send" -H "Content-Type: application/json" \
+#             --data-binary @payload2.json | head -c 200
+#
+#       - name: Write Job Summary
+#         if: always()
+#         run: |
+#           {
+#             echo "## Build ImmortalWrt (new)"
+#             echo ""
+#             echo "- 机型：${{ needs.resolve.outputs.devices_label }}"
+#             echo "- 配置文件：${{ needs.resolve.outputs.config_file }}"
+#             echo "- 额外软件包：$(if [ -n '${{ github.event.inputs.extra_packages }}' ]; then printf '%s' '${{ github.event.inputs.extra_packages }}' | sed 's/  */、/g'; else echo 无; fi)"
+#             echo "- 构建结果：${{ needs.build.result }}"
+#             echo "- Release：${{ steps.release.outputs.tag }}"
+#             echo "- 构建记录：[#${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+#           } >> "$GITHUB_STEP_SUMMARY"
