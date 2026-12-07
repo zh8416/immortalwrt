@@ -29,10 +29,10 @@ jobs:
       upstream_sha: ${{ steps.sync.outputs.upstream_sha }}
       result: ${{ steps.sync.outputs.result }}
     steps:
-      - name: Checkout owrt-ZHrgb
+      - name: Checkout owrt
         uses: actions/checkout@v4
         with:
-          ref: owrt-ZHrgb
+          ref: owrt
           fetch-depth: 0
 
       - name: Merge upstream owrt (abort on any conflict)
@@ -57,7 +57,7 @@ jobs:
           if git merge --no-edit --no-ff upstream/owrt; then
             AFTER=$(git rev-parse HEAD)
             if [ "$AFTER" != "$BEFORE" ]; then
-              git push origin HEAD:owrt-ZHrgb
+              git push origin HEAD:owrt
               echo "result=merged" >> "$GITHUB_OUTPUT"
               echo "合并成功并已推送：$BEFORE -> $AFTER"
             else
@@ -97,16 +97,16 @@ jobs:
       matrix: ${{ steps.group.outputs.matrix }}
       devices_label: ${{ steps.group.outputs.label }}
     steps:
-      - name: Checkout latest owrt-ZHrgb
+      - name: Checkout latest owrt
         uses: actions/checkout@v4
         with:
-          ref: owrt-ZHrgb
+          ref: owrt
           fetch-depth: 0
 
       - name: Ensure latest commit (after sync push)
         run: |
-          git fetch origin owrt-ZHrgb
-          git reset --hard origin/owrt-ZHrgb
+          git fetch origin owrt
+          git reset --hard origin/owrt
           echo "HEAD = $(git rev-parse HEAD)"
 
       - name: Verify config file
@@ -178,16 +178,16 @@ jobs:
         id: start_time
         run: echo "start_ts=$(date +%s)" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout latest owrt-ZHrgb
+      - name: Checkout latest owrt
         uses: actions/checkout@v4
         with:
-          ref: owrt-ZHrgb
+          ref: owrt
           fetch-depth: 0
 
       - name: Ensure latest commit (after sync push)
         run: |
-          git fetch origin owrt-ZHrgb
-          git reset --hard origin/owrt-ZHrgb
+          git fetch origin owrt
+          git reset --hard origin/owrt
           echo "HEAD = $(git rev-parse HEAD)"
 
       - name: Cache source downloads (dl/)
