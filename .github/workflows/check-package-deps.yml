@@ -49,7 +49,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@v4
         with:
-          ref: owrt-ZHrgb
+          ref: owrt
           fetch-depth: 1
 
       - name: Install build dependencies
