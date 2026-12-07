@@ -24,7 +24,7 @@ jobs:
       matrix:
         include:
           - arch: a53
-            branch: owrt-ZHrgb
+            branch: owrt
           - arch: a73
             branch: owrt-ZHrgb-a73
 
