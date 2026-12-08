@@ -3,9 +3,9 @@ name: Clean Old Caches
 on:
   workflow_dispatch:
   schedule:
-    # 每天北京时间 03:40（UTC 19:40），在 03:00 编译启动后运行，
+    # 每天北京时间 04:17（UTC 20:17），在 03:13 编译启动后运行，
     # 只清理编译不再需要的旧缓存，不碰当前 SHA 与最近一代。
-    - cron: '40 19 * * *'
+    - cron: '17 20 * * *'
 
 jobs:
   cleanup:
