@@ -1,0 +1,27 @@
+{
+	"luci-app-xiaomi-controller": {
+		"description": "Grant access to Xiaomi fan, RGB lighting, NFC and RF mode control",
+		"read": {
+			"uci": [ "xiaomi-controller", "be7000_radio", "wireless" ],
+			"ubus": {
+				"service": [ "list" ],
+				"system": [ "board" ],
+				"file": [ "read" ],
+				"be7000.radio": [ "status" ]
+			},
+			"file": {
+				"/var/run/xiaomi-controller.json": [ "read" ],
+				"/tmp/run/xiaomi-controller.json": [ "read" ],
+				"/var/run/xiaomi-nfc.json": [ "read" ],
+				"/tmp/run/xiaomi-nfc.json": [ "read" ]
+			}
+		},
+		"write": {
+			"uci": [ "xiaomi-controller", "be7000_radio" ],
+			"ubus": {
+				"be7000.radio": [ "set" ],
+				"system": [ "reboot" ]
+			}
+		}
+	}
+}
