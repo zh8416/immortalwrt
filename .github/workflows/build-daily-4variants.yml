@@ -8,7 +8,7 @@ name: 2 - 每日四版本编译（OC / honk / all / none）
 #   注：原手动工作流 build-all-new.yml 不发 release；本定时工作流负责发。
 on:
   schedule:
-    - cron: '45 1 * * *'   # UTC 01:45 = 北京时间 09:45（临时验证定时，验证后改回 03:13）
+    - cron: '0 19 * * *'   # UTC 19:00 = 北京时间次日 03:00（配合 254/0.1 多方兜底）
   workflow_dispatch:
 
 permissions:
