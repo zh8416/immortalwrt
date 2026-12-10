@@ -1,14 +1,16 @@
 name: 2 - 每日四版本编译（OC / honk / all / none）
 
-# 每天北京时间 03:00 触发：
+# 每天由 Auto-Clean（北京 03:00）完成后触发：
 #   1) 先合并上游 VIKINGYFY/immortalwrt:owrt 中不冲突的部分；
 #   2) 若合并存在冲突 -> 整体放弃、不 push、当日不编译；
 #   3) 无冲突 -> 用 all.config 基底，四版本(OC/honk/all/none) × 四机型全量编译；
 #   4) 产物上传 artifacts 并自动发布 GitHub Release（四版本合并为一个 release），文件名带版本标签。
 #   注：原手动工作流 build-all-new.yml 不发 release；本定时工作流负责发。
 on:
-  schedule:
-    - cron: '0 19 * * *'   # UTC 19:00 = 北京时间次日 03:00（配合 254/0.1 多方兜底）
+  # 由 Auto-Clean 完成后串联触发（先清缓存再编译）；手动触发保留给三方兜底
+  workflow_run:
+    workflows: ["Auto-Clean"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -194,18 +196,37 @@ jobs:
         uses: actions/cache@v4
         with:
           path: dl
-          key: openwrt-dl-${{ github.ref_name }}-${{ github.sha }}
+          key: openwrt-dl-${{ github.ref_name }}
           restore-keys: |
-            openwrt-dl-${{ github.ref_name }}-
+            openwrt-dl-
 
       - name: Cache ccache
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: openwrt-ccache-${{ matrix.variant }}-${{ matrix.target }}-${{ github.ref_name }}-${{ github.sha }}
+          key: openwrt-ccache-${{ matrix.variant }}-${{ matrix.target }}-${{ github.ref_name }}
           restore-keys: |
-            openwrt-ccache-${{ matrix.variant }}-${{ matrix.target }}-${{ github.ref_name }}-
-            openwrt-ccache-${{ matrix.target }}-${{ github.ref_name }}-
+            openwrt-ccache-${{ matrix.variant }}-${{ matrix.target }}-
+            openwrt-ccache-${{ matrix.target }}-
+
+      - name: Cache toolchain (staging host/tools, shared per target)
+        id: cache-staging
+        uses: actions/cache@v4
+        with:
+          path: |
+            ./staging_dir/host*
+            ./staging_dir/tool*
+          key: openwrt-staging-${{ matrix.target }}-${{ github.ref_name }}
+          restore-keys: |
+            openwrt-staging-${{ matrix.target }}-
+
+      - name: Refresh restored toolchain stamps
+        if: steps.cache-staging.outputs.cache-matched-key != ''
+        run: |
+          find ./staging_dir -type d -name "stamp" -not -path "*target*" | while read -r DIR; do
+            find "$DIR" -type f -exec touch {} +
+          done
+          echo "Toolchain stamps refreshed (skip host/tools rebuild)"
 
       - name: Free disk space
         run: |
@@ -430,10 +451,10 @@ jobs:
           if [ "$missing" -gt 0 ]; then echo "::error::$VARIANT 有 $missing 个额外软件包未生效"; exit 1; fi
 
       - name: Download sources
-        run: make download -j4
+        run: make download -j$(nproc)
 
       - name: Compile firmware
-        run: make -j4 || make -j1 V=s
+        run: make -j$(nproc) || make -j1 V=s
 
       - name: Collect assets (tag = ${{ matrix.variant }})
         id: collect
