@@ -1,0 +1,71 @@
+name: Auto-Clean
+
+on:
+  # 每天北京时间 03:00（UTC 19:00）先清缓存，完成后串联触发四版本编译
+  schedule:
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+
+# 注意：与 OpenWRT-CI 不同，本项目 release 全部保留，不做任何 release/tag 删除
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  auto_clean:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cleanup Caches (bounded, keep recent generations)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          KEEP_CCACHE: '2'
+          KEEP_TOOLCHAIN: '1'
+          KEEP_OTHER: '1'
+          MAX_TOTAL_MB: '9000'
+        run: |
+          set -euo pipefail
+          caches=$(gh api -H "Accept: application/vnd.github+json" \
+            /repos/$REPO/actions/caches --paginate \
+            -q '.actions_caches[] | [.id, .key, (.size_in_bytes//0), .created_at] | @tsv')
+          [ -z "$caches" ] && { echo "没有缓存"; exit 0; }
+
+          total_mb=$(awk -F'\t' '{s+=$3} END{print int(s/1024/1024)}' <<< "$caches")
+          echo "清理前：$(wc -l <<< "$caches") 个缓存，合计 ${total_mb} MiB"
+
+          # 按前缀分组（去掉末尾一段），每组按创建时间倒序保留 N 代
+          delete_ids=""
+          for prefix in $(awk -F'\t' '{key=$2; sub(/-[^-]+$/, "", key); print key}' <<< "$caches" | sort -u); do
+            case "$prefix" in
+              openwrt-ccache-*)  keep=$KEEP_CCACHE ;;
+              openwrt-staging-*) keep=$KEEP_TOOLCHAIN ;;
+              *)                 keep=$KEEP_OTHER ;;
+            esac
+            ids=$(awk -F'\t' -v p="$prefix" '
+              {key=$2; sub(/-[^-]+$/, "", key); if (key==p) print $4 "\t" $1}' <<< "$caches" | sort -r | cut -f2)
+            n=0
+            while read -r id; do
+              [ -z "$id" ] && continue
+              n=$((n+1))
+              if [ "$n" -gt "$keep" ]; then delete_ids="$delete_ids $id"; fi
+            done <<< "$ids"
+          done
+
+          for id in $delete_ids; do
+            gh api -X DELETE /repos/$REPO/actions/caches/$id >/dev/null || true
+          done
+
+          # 总量兜底：仍超 MAX_TOTAL_MB 时，从最旧缓存开始删到安全线
+          remaining=$(gh api -H "Accept: application/vnd.github+json" \
+            /repos/$REPO/actions/caches --paginate \
+            -q '.actions_caches[] | [.id, (.size_in_bytes//0), .created_at] | @tsv' | sort -k3)
+          total_mb=$(awk -F'\t' '{s+=$2} END{print int(s/1024/1024)}' <<< "$remaining")
+          while [ "$total_mb" -gt "$MAX_TOTAL_MB" ] && [ -n "$remaining" ]; do
+            oldest=$(head -1 <<< "$remaining" | cut -f1)
+            size_mb=$(head -1 <<< "$remaining" | cut -f2)
+            gh api -X DELETE /repos/$REPO/actions/caches/$oldest >/dev/null || true
+            remaining=$(tail -n +2 <<< "$remaining")
+            total_mb=$((total_mb - size_mb / 1024 / 1024))
+            echo "总量兜底：删除缓存 $oldest"
+          done
+          echo "清理完成，当前合计约 ${total_mb} MiB（release 未做任何删除）"
