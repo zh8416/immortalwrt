@@ -204,9 +204,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: openwrt-ccache-${{ matrix.variant }}-${{ matrix.target }}-${{ github.ref_name }}
+          key: openwrt-ccache-${{ matrix.target }}-${{ github.ref_name }}
           restore-keys: |
-            openwrt-ccache-${{ matrix.variant }}-${{ matrix.target }}-
             openwrt-ccache-${{ matrix.target }}-
 
       - name: Cache toolchain (staging host/tools, shared per target)
