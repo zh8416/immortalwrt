@@ -15,7 +15,7 @@ on:
 
 permissions:
   contents: write
-  actions: read
+  actions: write
 
 concurrency:
   group: build-daily-4variants-${{ github.ref }}
@@ -200,32 +200,38 @@ jobs:
           restore-keys: |
             openwrt-dl-
 
-      - name: Cache ccache
-        uses: actions/cache@v4
-        with:
-          path: .ccache
-          key: openwrt-ccache-${{ matrix.target }}-${{ github.ref_name }}
-          restore-keys: |
-            openwrt-ccache-${{ matrix.target }}-
+      - name: Compute build cache key (CI-style, per target with source hash)
+        id: cache-key
+        run: |
+          set -euo pipefail
+          HEAD_HASH=$(git rev-parse HEAD)
+          PREFIX="openwrt-build-${{ matrix.target }}"
+          echo "CACHE_PREFIX=$PREFIX" >> "$GITHUB_ENV"
+          echo "CACHE_KEY=$PREFIX-$HEAD_HASH" >> "$GITHUB_ENV"
+          echo "cache_key=$PREFIX-$HEAD_HASH" >> "$GITHUB_OUTPUT"
+          echo "cache_prefix=$PREFIX" >> "$GITHUB_OUTPUT"
 
-      - name: Cache toolchain (staging host/tools, shared per target)
-        id: cache-staging
-        uses: actions/cache@v4
+      - name: Restore build cache (ccache + toolchain, CI-style)
+        id: cache-restore
+        uses: actions/cache/restore@v4
         with:
+          key: ${{ env.CACHE_KEY }}
+          restore-keys: |
+            ${{ env.CACHE_PREFIX }}-
           path: |
+            ./.ccache
             ./staging_dir/host*
             ./staging_dir/tool*
-          key: openwrt-staging-${{ matrix.target }}-${{ github.ref_name }}
-          restore-keys: |
-            openwrt-staging-${{ matrix.target }}-
 
-      - name: Refresh restored toolchain stamps
-        if: steps.cache-staging.outputs.cache-matched-key != ''
+      - name: Prepare restored build cache (touch stamps)
+        if: steps.cache-restore.outputs.cache-matched-key != ''
         run: |
           find ./staging_dir -type d -name "stamp" -not -path "*target*" | while read -r DIR; do
             find "$DIR" -type f -exec touch {} +
           done
-          echo "Toolchain stamps refreshed (skip host/tools rebuild)"
+          mkdir -p ./tmp
+          echo "1" > ./tmp/.build
+          echo "restored cache: ${{ steps.cache-restore.outputs.cache-matched-key }}"
 
       - name: Free disk space
         run: |
@@ -440,6 +446,17 @@ jobs:
       - name: Compile firmware
         run: make -j$(nproc) || make -j1 V=s
 
+      - name: Save build cache (CI-style, only on cache miss)
+        if: ${{ success() && steps.cache-restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ env.CACHE_KEY }}
+          path: |
+            ./.ccache
+            ./staging_dir/host*
+            ./staging_dir/tool*
+
       - name: Collect assets (tag = ${{ matrix.variant }})
         id: collect
         env:
@@ -541,6 +558,40 @@ jobs:
           } > release_body.md
           gh release create "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --title "$TAG (每日四版本 OC/honk/all/none)" --notes-file release_body.md
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  # ---------- 缓存轮转：每 target 只保留最新 key，防止 10GB 爆仓（照搬 CI 机制） ----------
+  cache-rollover:
+    name: Roll build cache generations
+    needs: [build]
+    if: ${{ always() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: imm-cache-rollover-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Keep only newest cache per target
+        run: |
+          set -euo pipefail
+          echo "=== before cleanup ==="
+          gh cache list --repo "$GH_REPO" --limit 100 --json id,key,lastAccessedAt \
+            --jq '.[] | select(.key | startswith("openwrt-build-")) | [.key,.id,.lastAccessedAt] | @tsv' | sort
+
+          gh cache list --repo "$GH_REPO" --limit 100 --json id,key,lastAccessedAt \
+            --jq '.[] | select(.key | startswith("openwrt-build-")) | [.key,.id,.lastAccessedAt] | @tsv' | \
+            sort -k1,1 -k3,3r | awk -F'\t' '
+              { split($1,p,"-"); target=p[3]; if (seen[target]++) print $2 }
+            ' | while read -r CID; do
+              [ -n "$CID" ] || continue
+              echo "delete old cache id=$CID"
+              gh cache delete "$CID" --repo "$GH_REPO" || echo "warning: delete $CID failed"
+            done
+
+          echo "=== after cleanup ==="
+          gh cache list --repo "$GH_REPO" --limit 100 --json key,sizeInBytes \
+            --jq '.[] | select(.key | startswith("openwrt-")) | [.key,.sizeInBytes] | @tsv'
 
   # ---------- 5. 汇总通知 ----------
   notify:
