@@ -127,7 +127,7 @@ jobs:
           VARIANTS = [
               ("OC",   "luci-app-openclash"),
               ("honk", "luci-app-honk"),
-              ("all",  "luci-app-openclash luci-app-honk luci-app-adguardhome"),
+              ("all",  "luci-app-openclash luci-app-honk luci-app-adguardhome luci-i18n-adguardhome-zh-cn"),
               ("none", ""),
           ]
           # 机型 -> (分组key, board, subtarget, 显示名)
@@ -402,6 +402,17 @@ jobs:
           echo "--- honk 来源确认 ---"
           readlink -f package/feeds/honk/honk 2>/dev/null || true
           readlink -f package/feeds/honk/luci-app-honk 2>/dev/null || true
+
+      - name: Use MinimaxFlora AdGuardHome
+        run: |
+          set -euo pipefail
+          rm -rf feeds/luci/applications/luci-app-adguardhome
+          rm -rf package/feeds/adg/luci-app-adguardhome
+          rm -rf package/luci-app-adguardhome
+          git clone --depth=1 --single-branch \
+            https://github.com/MinimaxFlora/luci-app-adguardhome.git \
+            package/luci-app-adguardhome
+          echo "MinimaxFlora version: $(grep -m1 'PKG_VERSION' package/luci-app-adguardhome/Makefile)"
 
       - name: Prepare build config
         run: |

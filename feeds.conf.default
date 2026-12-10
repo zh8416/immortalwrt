@@ -6,6 +6,7 @@ src-git honk https://github.com/kenzok8/openwrt-honk
 src-git kenzok https://github.com/kenzok8/small-package.git
 src-git jell https://github.com/kenzok8/jell.git
 src-git vantage https://github.com/anothaDev/luci-theme-vantage.git
+src-git adg https://github.com/MinimaxFlora/luci-app-adguardhome.git
 #src-git video https://github.com/openwrt/video.git
 #src-git pon_drivers https://github.com/pbs05/openwrt-pon-drivers.git
 #src-git pon_userspace https://github.com/pbs05/openwrt-pon-userspace.git
