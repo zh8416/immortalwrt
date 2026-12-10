@@ -398,21 +398,6 @@ jobs:
           readlink -f package/feeds/honk/honk 2>/dev/null || true
           readlink -f package/feeds/honk/luci-app-honk 2>/dev/null || true
 
-      - name: Use jell luci-app-adguardhome (Lua/CBI full options)
-        run: |
-          set -e
-          # 删除官方 luci 的 JS 版（参数选项少），运行时替换，不改 git 源
-          rm -rf feeds/luci/applications/luci-app-adguardhome
-          rm -f package/feeds/luci/luci-app-adguardhome
-          # 克隆 jell 的 Lua/CBI 版（luasrc/model/cbi + init.d/AdGuardHome），只取该包
-          git clone --depth=1 --single-branch --branch main \
-            https://github.com/kenzok8/jell.git /tmp/jell-adg
-          cp -rf /tmp/jell-adg/luci-app-adguardhome package/
-          rm -rf /tmp/jell-adg
-          echo "--- jell 版就位确认 ---"
-          ls -d package/luci-app-adguardhome/luasrc/model/cbi/AdGuardHome \
-            package/luci-app-adguardhome/root/etc/init.d/AdGuardHome
-
       - name: Prepare build config
         run: |
           echo "CONFIG_DEVEL=y" >> .config
