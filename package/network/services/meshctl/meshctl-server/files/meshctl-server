@@ -1,0 +1,38 @@
+#!/bin/sh
+# meshctl-server - CAP 侧守护进程（四机型通用）
+# 功能：配置分发 + 拓扑汇总 + MQTT broker 管理
+# 适用：BE7000/BE10000/AX3600/AX1800
+
+. /lib/functions.sh 2>/dev/null
+. /usr/share/meshctl/meshctl-common.sh 2>/dev/null
+
+MESHCTL_CONF="/etc/config/meshctl"
+
+meshctl_server_main() {
+    meshctl_state_init
+    local board=$(meshctl_detect_board)
+    local driver=$(meshctl_detect_wifi_driver)
+    local role=$(meshctl_resolve_role)
+
+    meshctl_log "server start: board=$board driver=$driver role=$role"
+
+    # 仅 CAP 角色运行 server
+    if [ "$role" != "cap" ]; then
+        meshctl_log "role is $role, not cap; server idle"
+        return 0
+    fi
+
+    # 1. 启动 mosquitto broker（配置同步）
+    meshctl_log "starting mosquitto broker"
+    /etc/init.d/mosquitto start 2>/dev/null
+
+    # 2. 初始化拓扑汇总文件（参考小米 /tmp/xq_whc_quire）
+    local topo_file="/var/run/meshctl/topology.json"
+    echo '{"nodes":[],"updated":"$(date +%s)"}' > "$topo_file"
+
+    # 3. 注册 ubus 对象（RE 通过 ubus 注册/查询）
+    meshctl_log "meshctl-server ready (CAP)"
+}
+
+# procd 入口
+meshctl_server_main "$@"
