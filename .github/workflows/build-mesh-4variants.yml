@@ -26,6 +26,8 @@ jobs:
     steps:
       - name: Checkout current branch
         uses: actions/checkout@v4
+
+      - name: Verify config file
         id: cfg
         run: |
           CONFIG_FILE="all.config"
