@@ -21,8 +21,12 @@ define Build/Compile
 endef
 
 define Package/meshctl-roam/install
+	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_BIN) ./files/meshctl-roam $(1)/usr/sbin/meshctl-roam
 	$(INSTALL_DIR) $(1)/usr/share/meshctl
 	$(INSTALL_DATA) ./files/roam.conf $(1)/usr/share/meshctl/roam.conf
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./files/meshctl-roam.init $(1)/etc/init.d/meshctl-roam
 endef
 
 $(eval $(call BuildPackage,meshctl-roam))

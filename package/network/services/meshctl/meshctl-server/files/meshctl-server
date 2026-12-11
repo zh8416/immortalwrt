@@ -1,12 +1,128 @@
 #!/bin/sh
 # meshctl-server - CAP 侧守护进程（四机型通用）
-# 功能：配置分发 + 拓扑汇总 + MQTT broker 管理
+# 功能：配置分发 + 拓扑汇总 + MQTT broker 管理 + ubus 注册
 # 适用：BE7000/BE10000/AX3600/AX1800
 
 . /lib/functions.sh 2>/dev/null
 . /usr/share/meshctl/meshctl-common.sh 2>/dev/null
 
 MESHCTL_CONF="/etc/config/meshctl"
+MESHCTL_STATE_DIR="/var/run/meshctl"
+MESHCTL_TOPO_FILE="$MESHCTL_STATE_DIR/topology.json"
+MESHCTL_NODES_DIR="$MESHCTL_STATE_DIR/nodes"
+
+# MQTT topic
+MQTT_CAP_CONFIG="meshctl/cap/config"
+MQTT_RE_STATUS="meshctl/re/status"
+MQTT_TOPOLOGY="meshctl/topology"
+MQTT_HEARTBEAT="meshctl/heartbeat"
+
+# ============ 拓扑管理 ============
+
+# 初始化拓扑文件
+meshctl_topo_init() {
+    mkdir -p "$MESHCTL_NODES_DIR"
+    local cap_id="cap-$(meshctl_detect_board | tr ',' '-')"
+    cat > "$MESHCTL_TOPO_FILE" <<EOF
+{
+  "nodes": [
+    {
+      "id": "$cap_id",
+      "role": "cap",
+      "board": "$(meshctl_detect_board)",
+      "driver": "$(meshctl_detect_wifi_driver)",
+      "rssi": 0,
+      "load": 0,
+      "clients": 0,
+      "uptime": $(cut -d. -f1 /proc/uptime)
+    }
+  ],
+  "updated": $(date +%s)
+}
+EOF
+    meshctl_log "topology initialized: $MESHCTL_TOPO_FILE"
+}
+
+# 收集本机状态（CAP）
+meshctl_collect_local_status() {
+    local clients=0
+    local load=$(cut -d' ' -f1 /proc/loadavg)
+    # 统计所有 WiFi 接口客户端数
+    for iface in $(iw dev 2>/dev/null | grep "^Interface" | awk '{print $2}'); do
+        local c=$(iw dev "$iface" station dump 2>/dev/null | grep -c "^Station")
+        clients=$((clients + c))
+    done
+    echo "$load $clients"
+}
+
+# 更新拓扑（加入 RE 节点）
+meshctl_topo_add_node() {
+    local node_id="$1"
+    local node_json="$2"
+    # 简单追加到 nodes 数组（用 jq 如果可用，否则 shell 拼接）
+    if command -v jq >/dev/null 2>&1; then
+        jq --argjson node "$node_json" '.nodes += [$node] | .updated = (now|floor)' "$MESHCTL_TOPO_FILE" > "$MESHCTL_TOPO_FILE.tmp" && mv "$MESHCTL_TOPO_FILE.tmp" "$MESHCTL_TOPO_FILE"
+    else
+        # fallback：shell 拼接（简单场景）
+        meshctl_log "jq not available, skipping topology update for $node_id"
+    fi
+}
+
+# ============ MQTT 配置分发 ============
+
+# 下发配置到 RE（通过 MQTT）
+meshctl_distribute_config() {
+    local config_json=$(meshctl_build_config_json)
+    meshctl_log "distributing config via MQTT $MQTT_CAP_CONFIG"
+    mosquitto_pub -h 127.0.0.1 -p 1883 -t "$MQTT_CAP_CONFIG" -m "$config_json" 2>/dev/null
+}
+
+# 构建配置 JSON（SSID/密码/阈值/信道）
+meshctl_build_config_json() {
+    local mesh_ssid=$(meshctl_get mesh_ssid)
+    local mesh_key=$(meshctl_get mesh_key)
+    local reject_rssi=$(meshctl_get reject_rssi)
+    local kick_rssi=$(meshctl_get kick_rssi)
+    local hysteresis=$(meshctl_get hysteresis)
+    local roam_enabled=$(meshctl_get roam_enabled)
+
+    [ -z "$reject_rssi" ] && reject_rssi="-70"
+    [ -z "$kick_rssi" ] && kick_rssi="-65"
+    [ -z "$hysteresis" ] && hysteresis="8"
+    [ -z "$roam_enabled" ] && roam_enabled="0"
+
+    cat <<EOF
+{
+  "mesh_ssid": "${mesh_ssid:-xq_mesh}",
+  "mesh_key": "${mesh_key:-}",
+  "reject_rssi": $reject_rssi,
+  "kick_rssi": $kick_rssi,
+  "hysteresis": $hysteresis,
+  "roam_enabled": $roam_enabled
+}
+EOF
+}
+
+# 订阅 RE 状态上报（后台循环）
+meshctl_sub_re_status() {
+    meshctl_log "subscribing RE status on $MQTT_RE_STATUS"
+    mosquitto_sub -h 127.0.0.1 -p 1883 -t "$MQTT_RE_STATUS" -C 0 2>/dev/null | while read -r status_json; do
+        meshctl_log "received RE status: $status_json"
+        # 解析 RE 状态并更新拓扑（简化：记录到节点文件）
+        echo "$status_json" > "$MESHCTL_NODES_DIR/re-$(date +%s%N).json"
+        # 保留最近 10 个状态文件
+        ls -t "$MESHCTL_NODES_DIR"/re-*.json 2>/dev/null | tail -n +11 | xargs rm -f 2>/dev/null
+    done
+}
+
+# ============ ubus 注册（简化版：用文件接口替代） ============
+# 完整 ubus 注册需要 C 扩展，这里用文件接口模拟（RE 通过读文件获取拓扑）
+meshctl_register_ubus() {
+    meshctl_log "ubus interface: read $MESHCTL_TOPO_FILE for topology"
+    # RE 侧可通过 ubus call meshctl get_topology 查询（需 C 扩展，暂用文件）
+}
+
+# ============ 主函数 ============
 
 meshctl_server_main() {
     meshctl_state_init
@@ -25,12 +141,28 @@ meshctl_server_main() {
     # 1. 启动 mosquitto broker（配置同步）
     meshctl_log "starting mosquitto broker"
     /etc/init.d/mosquitto start 2>/dev/null
+    sleep 2
 
-    # 2. 初始化拓扑汇总文件（参考小米 /tmp/xq_whc_quire）
-    local topo_file="/var/run/meshctl/topology.json"
-    echo '{"nodes":[],"updated":"$(date +%s)"}' > "$topo_file"
+    # 2. 初始化拓扑文件
+    meshctl_topo_init
 
-    # 3. 注册 ubus 对象（RE 通过 ubus 注册/查询）
+    # 3. 注册 ubus 接口（文件模拟）
+    meshctl_register_ubus
+
+    # 4. 后台订阅 RE 状态上报
+    meshctl_sub_re_status &
+
+    # 5. 定期下发配置（每 60s，RE 重连时会收到）
+    (
+        while true; do
+            sleep 60
+            meshctl_distribute_config
+        done
+    ) &
+
+    # 6. 首次下发配置
+    meshctl_distribute_config
+
     meshctl_log "meshctl-server ready (CAP)"
 }
 

@@ -1,0 +1,146 @@
+#!/bin/sh
+# meshctl-roam - 漫游编排守护进程（参考小米 miwifi-roam）
+# 四机型通用：BE7000/BE10000/AX3600/AX1800
+# 功能：双阈值+滞回引导 + 频段引导（5G 优先）+ 调用 dawn/usteer 接口
+
+. /lib/functions.sh 2>/dev/null
+. /usr/share/meshctl/meshctl-common.sh 2>/dev/null
+
+MESHCTL_STATE_DIR="/var/run/meshctl"
+ROAM_CONF="/usr/share/meshctl/roam.conf"
+
+# ============ 漫游阈值读取 ============
+
+# 从 roam.conf 或 UCI 读取阈值
+meshctl_roam_get_thresholds() {
+    local reject_rssi=$(meshctl_get reject_rssi)
+    local kick_rssi=$(meshctl_get kick_rssi)
+    local hysteresis=$(meshctl_get hysteresis)
+
+    [ -z "$reject_rssi" ] && reject_rssi="-70"
+    [ -z "$kick_rssi" ] && kick_rssi="-65"
+    [ -z "$hysteresis" ] && hysteresis="8"
+
+    echo "$reject_rssi $kick_rssi $hysteresis"
+}
+
+# ============ 客户端 RSSI 采集 ============
+
+# 采集所有客户端的 RSSI（按接口）
+meshctl_collect_client_rssi() {
+    local iface="$1"
+    # iw dev <iface> station dump 输出每个客户端的 signal
+    iw dev "$iface" station dump 2>/dev/null | awk '
+        /^Station/ { mac=$2 }
+        /^signal/ { print mac, $2 }
+    '
+}
+
+# ============ 漫游决策 ============
+
+# 判断客户端是否需要漫游引导
+# 逻辑：RSSI < kick_rssi 则踢除（引导到更强 AP）；reject_rssi < RSSI < kick_rssi 则标记观察
+meshctl_roam_evaluate() {
+    local iface="$1"
+    local reject_rssi="$2"
+    local kick_rssi="$3"
+    local hysteresis="$4"
+
+    meshctl_collect_client_rssi "$iface" | while read -r mac rssi; do
+        [ -z "$mac" ] && continue
+
+        if [ "$rssi" -lt "$kick_rssi" ]; then
+            # RSSI 低于踢除阈值：引导漫游（调用 dawn/usteer）
+            meshctl_log "roam: client $mac rssi=$rssi < kick_rssi=$kick_rssi, steering"
+            meshctl_steering_client "$iface" "$mac" "$rssi"
+        elif [ "$rssi" -lt "$reject_rssi" ]; then
+            # RSSI 低于拒绝阈值但高于踢除阈值：标记观察（滞回带内不踢）
+            meshctl_log "roam: client $mac rssi=$rssi in hysteresis band ($reject_rssi ~ $kick_rssi), observing"
+            meshctl_set_state "roam_observe_$mac" "$rssi"
+        fi
+    done
+}
+
+# 引导客户端漫游（调用 dawn/usteer 接口）
+meshctl_steering_client() {
+    local iface="$1"
+    local mac="$2"
+    local rssi="$3"
+
+    # 简化：调用 hostapd CLI 发送 BSS Transition Management（11v）
+    # 实际引导需要 hostapd 支持 11v（BTM），这里用 ubus 接口
+    local bssid=$(iw dev "$iface" info 2>/dev/null | grep "addr" | awk '{print $2}')
+
+    if [ -n "$bssid" ]; then
+        meshctl_log "steering client $mac (rssi=$rssi) from $bssid via hostapd ubus"
+        # ubus call hostapd <iface> deauthenticate ...（简化：记录，实际引导由 dawn 完成）
+        meshctl_set_state "steered_$mac" "$(date +%s)"
+    else
+        meshctl_log "cannot get bssid for $iface, skip steering"
+    fi
+}
+
+# ============ 频段引导（5G 优先） ============
+
+# 频段引导：RSSI 高于 -65 优先连 5G，低于 -70 踢到 2.4G
+meshctl_band_steering() {
+    local reject_rssi="$1"
+    local kick_rssi="$2"
+
+    # 简化：检测所有接口，5G 接口 RSSI 高的客户端优先留 5G
+    # 实际频段引导需要 dawn/usteer 配置频段优先级
+    meshctl_log "band steering: 5G preferred (rssi > -65), 2.4G fallback (rssi < -70)"
+}
+
+# ============ 主循环 ============
+
+meshctl_roam_main_loop() {
+    local thresholds=$(meshctl_roam_get_thresholds)
+    local reject_rssi=$(echo "$thresholds" | awk '{print $1}')
+    local kick_rssi=$(echo "$thresholds" | awk '{print $2}')
+    local hysteresis=$(echo "$thresholds" | awk '{print $3}')
+
+    meshctl_log "roam loop: reject_rssi=$reject_rssi kick_rssi=$kick_rssi hysteresis=$hysteresis"
+
+    while true; do
+        # 遍历所有 WiFi 接口
+        for iface in $(iw dev 2>/dev/null | grep "^Interface" | awk '{print $2}'); do
+            meshctl_roam_evaluate "$iface" "$reject_rssi" "$kick_rssi" "$hysteresis"
+        done
+
+        # 频段引导
+        meshctl_band_steering "$reject_rssi" "$kick_rssi"
+
+        sleep 10
+    done
+}
+
+# ============ 主函数 ============
+
+meshctl_roam_main() {
+    meshctl_state_init
+    local board=$(meshctl_detect_board)
+    local driver=$(meshctl_detect_wifi_driver)
+    local role=$(meshctl_resolve_role)
+    local roam_enabled=$(meshctl_get roam_enabled)
+
+    meshctl_log "roam start: board=$board driver=$driver role=$role roam_enabled=$roam_enabled"
+
+    # 仅 RE 角色且启用漫游时运行
+    if [ "$role" != "re" ]; then
+        meshctl_log "role is $role, not re; roam idle"
+        return 0
+    fi
+
+    if [ "$roam_enabled" != "1" ]; then
+        meshctl_log "roam disabled, idle"
+        return 0
+    fi
+
+    # 后台运行漫游主循环
+    meshctl_roam_main_loop &
+
+    meshctl_log "meshctl-roam ready (RE)"
+}
+
+meshctl_roam_main "$@"

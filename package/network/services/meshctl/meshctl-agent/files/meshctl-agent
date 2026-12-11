@@ -1,10 +1,174 @@
 #!/bin/sh
 # meshctl-agent - RE 侧守护进程（四机型通用）
-# 功能：连接 CAP + 配置同步 + 选路决策 + 漫游引导
+# 功能：连接 CAP + 配置同步 + 状态上报 + 心跳 + 漫游编排
 # 适用：BE7000/BE10000/AX3600/AX1800
 
 . /lib/functions.sh 2>/dev/null
 . /usr/share/meshctl/meshctl-common.sh 2>/dev/null
+
+MESHCTL_STATE_DIR="/var/run/meshctl"
+
+# MQTT topic
+MQTT_CAP_CONFIG="meshctl/cap/config"
+MQTT_RE_STATUS="meshctl/re/status"
+MQTT_HEARTBEAT="meshctl/heartbeat"
+
+# ============ 状态采集 ============
+
+# 采集本机 RSSI（所有 WiFi 接口）
+meshctl_collect_rssi() {
+    local total=0
+    local count=0
+    for iface in $(iw dev 2>/dev/null | grep "^Interface" | awk '{print $2}'); do
+        local rssi=$(iw dev "$iface" station dump 2>/dev/null | grep "signal" | awk '{print $2}' | head -1)
+        if [ -n "$rssi" ]; then
+            total=$((total + rssi))
+            count=$((count + 1))
+        fi
+    done
+    [ "$count" -gt 0 ] && echo $((total / count)) || echo "-70"
+}
+
+# 采集本机负载
+meshctl_collect_load() {
+    cut -d' ' -f1 /proc/loadavg
+}
+
+# 采集本机连接数
+meshctl_collect_clients() {
+    local clients=0
+    for iface in $(iw dev 2>/dev/null | grep "^Interface" | awk '{print $2}'); do
+        local c=$(iw dev "$iface" station dump 2>/dev/null | grep -c "^Station")
+        clients=$((clients + c))
+    done
+    echo "$clients"
+}
+
+# 构建状态 JSON
+meshctl_build_status_json() {
+    local board=$(meshctl_detect_board)
+    local driver=$(meshctl_detect_wifi_driver)
+    local rssi=$(meshctl_collect_rssi)
+    local load=$(meshctl_collect_load)
+    local clients=$(meshctl_collect_clients)
+    local uptime=$(cut -d. -f1 /proc/uptime)
+
+    cat <<EOF
+{
+  "id": "re-$(echo "$board" | tr ',' '-')",
+  "role": "re",
+  "board": "$board",
+  "driver": "$driver",
+  "rssi": $rssi,
+  "load": $load,
+  "clients": $clients,
+  "uptime": $uptime,
+  "timestamp": $(date +%s)
+}
+EOF
+}
+
+# ============ 配置应用 ============
+
+# 应用 CAP 下发的配置
+meshctl_apply_config() {
+    local config_json="$1"
+    meshctl_log "applying config from CAP"
+
+    # 解析 JSON（用 jq 如果可用，否则 grep/sed 简化解析）
+    if command -v jq >/dev/null 2>&1; then
+        local mesh_ssid=$(echo "$config_json" | jq -r '.mesh_ssid // empty')
+        local mesh_key=$(echo "$config_json" | jq -r '.mesh_key // empty')
+        local reject_rssi=$(echo "$config_json" | jq -r '.reject_rssi // empty')
+        local kick_rssi=$(echo "$config_json" | jq -r '.kick_rssi // empty')
+        local hysteresis=$(echo "$config_json" | jq -r '.hysteresis // empty')
+        local roam_enabled=$(echo "$config_json" | jq -r '.roam_enabled // empty')
+    else
+        # fallback：shell 解析（简单场景）
+        mesh_ssid=$(echo "$config_json" | grep -oP '"mesh_ssid":\s*"\K[^"]+')
+        mesh_key=$(echo "$config_json" | grep -oP '"mesh_key":\s*"\K[^"]+')
+        reject_rssi=$(echo "$config_json" | grep -oP '"reject_rssi":\s*\K-?[0-9]+')
+        kick_rssi=$(echo "$config_json" | grep -oP '"kick_rssi":\s*\K-?[0-9]+')
+        hysteresis=$(echo "$config_json" | grep -oP '"hysteresis":\s*\K-?[0-9]+')
+        roam_enabled=$(echo "$config_json" | grep -oP '"roam_enabled":\s*\K[01]')
+    fi
+
+    # 应用漫游阈值到 UCI
+    [ -n "$reject_rssi" ] && uci set meshctl.cfg.reject_rssi="$reject_rssi"
+    [ -n "$kick_rssi" ] && uci set meshctl.cfg.kick_rssi="$kick_rssi"
+    [ -n "$hysteresis" ] && uci set meshctl.cfg.hysteresis="$hysteresis"
+    [ -n "$roam_enabled" ] && uci set meshctl.cfg.roam_enabled="$roam_enabled"
+    uci commit meshctl
+
+    # 应用 mesh SSID/密码（如果有）
+    if [ -n "$mesh_ssid" ]; then
+        meshctl_log "mesh ssid received: $mesh_ssid (application requires hostapd config, skipped in skeleton)"
+        # 实际 mesh 接口创建需要 hostapd/wpad 配置，这里只记录
+        meshctl_set_state "mesh_ssid" "$mesh_ssid"
+    fi
+
+    meshctl_log "config applied: reject_rssi=$reject_rssi kick_rssi=$kick_rssi hysteresis=$hysteresis roam=$roam_enabled"
+}
+
+# ============ MQTT 同步 ============
+
+# 订阅 CAP 配置下发
+meshctl_sub_cap_config() {
+    local cap_ip=$(meshctl_get cap_ip)
+    local mqtt_port=$(meshctl_get mqtt_port)
+    [ -z "$mqtt_port" ] && mqtt_port="1883"
+
+    meshctl_log "subscribing CAP config on $cap_ip:$mqtt_port $MQTT_CAP_CONFIG"
+    mosquitto_sub -h "$cap_ip" -p "$mqtt_port" -t "$MQTT_CAP_CONFIG" -C 0 2>/dev/null | while read -r config_json; do
+        meshctl_apply_config "$config_json"
+    done
+}
+
+# 上报状态到 CAP（定时）
+meshctl_report_status() {
+    local cap_ip=$(meshctl_get cap_ip)
+    local mqtt_port=$(meshctl_get mqtt_port)
+    [ -z "$mqtt_port" ] && mqtt_port="1883"
+
+    meshctl_log "reporting status to CAP $cap_ip:$mqtt_port $MQTT_RE_STATUS"
+    while true; do
+        local status_json=$(meshctl_build_status_json)
+        mosquitto_pub -h "$cap_ip" -p "$mqtt_port" -t "$MQTT_RE_STATUS" -m "$status_json" 2>/dev/null
+        sleep 10
+    done
+}
+
+# 心跳（定时）
+meshctl_heartbeat() {
+    local cap_ip=$(meshctl_get cap_ip)
+    local mqtt_port=$(meshctl_get mqtt_port)
+    [ -z "$mqtt_port" ] && mqtt_port="1883"
+
+    meshctl_log "heartbeat to CAP $cap_ip:$mqtt_port $MQTT_HEARTBEAT"
+    while true; do
+        mosquitto_pub -h "$cap_ip" -p "$mqtt_port" -t "$MQTT_HEARTBEAT" -m "{\"ts\":$(date +%s)}" 2>/dev/null
+        sleep 30
+    done
+}
+
+# ============ 漫游编排（简化：调用 dawn/usteer 接口） ============
+
+meshctl_roam_orchestrate() {
+    local roam_enabled=$(meshctl_get roam_enabled)
+    if [ "$roam_enabled" != "1" ]; then
+        meshctl_log "roam disabled, skipping orchestration"
+        return 0
+    fi
+
+    local thresholds=$(meshctl_roam_thresholds)
+    meshctl_log "roam enabled, thresholds: $thresholds"
+
+    # 实际漫游由 dawn/usteer 处理，这里只做编排（调用 ubus 接口）
+    # 简化：记录漫游状态，实际引导由 dawn 完成
+    meshctl_set_state "roam_active" "1"
+}
+
+# ============ 主函数 ============
 
 meshctl_agent_main() {
     meshctl_state_init
@@ -21,27 +185,32 @@ meshctl_agent_main() {
     fi
 
     local cap_ip=$(meshctl_get cap_ip)
+    if [ -z "$cap_ip" ]; then
+        meshctl_log "cap_ip not configured, agent idle"
+        return 0
+    fi
+
     meshctl_log "connecting to CAP at $cap_ip"
 
-    # 1. 记录当前状态（参考小米 /var/run/topomon/）
+    # 1. 记录当前状态
     meshctl_set_state "role" "re"
     meshctl_set_state "cap_ip" "$cap_ip"
     meshctl_set_state "driver" "$driver"
 
-    # 2. 订阅 MQTT 配置同步（参考小米 xq_info_sync_mqtt）
-    local mqtt_host=$(meshctl_get mqtt_host)
-    local mqtt_port=$(meshctl_get mqtt_port)
-    [ -z "$mqtt_port" ] && mqtt_port="8883"
-    meshctl_log "subscribing MQTT $mqtt_host:$mqtt_port"
+    # 2. 后台订阅 CAP 配置下发
+    meshctl_sub_cap_config &
 
-    # 3. 启动漫游引导（如果启用）
-    local roam_enabled=$(meshctl_get roam_enabled)
-    if [ "$roam_enabled" = "1" ]; then
-        meshctl_log "roam enabled, thresholds: $(meshctl_roam_thresholds)"
-        # 实际漫游由 dawn/usteer + hostapd 处理，这里只做编排
-    fi
+    # 3. 后台上报状态（每 10s）
+    meshctl_report_status &
+
+    # 4. 后台心跳（每 30s）
+    meshctl_heartbeat &
+
+    # 5. 漫游编排（如果启用）
+    meshctl_roam_orchestrate &
 
     meshctl_log "meshctl-agent ready (RE)"
 }
 
+# procd 入口
 meshctl_agent_main "$@"

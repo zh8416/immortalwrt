@@ -1,14 +1,145 @@
 #!/bin/sh
 # meshctl-topomon - 选路决策守护进程（抄小米 topomon 逻辑）
 # 四机型通用：BE7000/BE10000/AX3600/AX1800
-# 功能：按 bestmac/best_hop/best_rate 选最优上行 + 父子树 + 环路检测
+# 功能：按 RSSI(60%) + 负载(20%) + 跳数(20%) 选最优上行 + 路径切换（滞回）
 
 . /lib/functions.sh 2>/dev/null
 . /usr/share/meshctl/meshctl-common.sh 2>/dev/null
 
-# RSSI 阈值（参考小米 topomon_action.sh）
-RSSI_THRESHOLD_FAR=-70
-RSSI_THRESHOLD_NEAR=-50
+MESHCTL_STATE_DIR="/var/run/meshctl"
+MESHCTL_TOPO_FILE="$MESHCTL_STATE_DIR/topology.json"
+
+# 选路权重（参考小米 topomon）
+WEIGHT_RSSI=60
+WEIGHT_LOAD=20
+WEIGHT_HOP=20
+
+# 路径切换滞回（避免抖动）
+HYSTERESIS_DB=8
+MIN_SWITCH_INTERVAL=60  # 最小切换间隔（秒）
+
+# ============ 选路算法 ============
+
+# 计算路径得分（RSSI 归一化 + 负载归一化 + 跳数归一化）
+# score = rssi_weight * (rssi_norm) + load_weight * (1 - load_norm) + hop_weight * (1 - hop_norm)
+meshctl_calc_path_score() {
+    local rssi="$1"
+    local load="$2"
+    local hop="$3"
+
+    # RSSI 归一化：-100 dBm → 0, -30 dBm → 1
+    local rssi_norm=$(( (rssi + 100) / 70 ))
+    [ "$rssi_norm" -lt 0 ] && rssi_norm=0
+    [ "$rssi_norm" -gt 100 ] && rssi_norm=100
+
+    # 负载归一化：0 → 0, 1.0 → 1（简化：load * 100，上限 100）
+    local load_norm=$(echo "$load * 100" | awk '{printf "%d", $1}')
+    [ "$load_norm" -gt 100 ] && load_norm=100
+
+    # 跳数归一化：1 → 0, 4+ → 1（简化：hop / 4，上限 100）
+    local hop_norm=$(( hop * 25 ))
+    [ "$hop_norm" -gt 100 ] && hop_norm=100
+
+    # 加权得分
+    local score=$(( (WEIGHT_RSSI * rssi_norm + WEIGHT_LOAD * (100 - load_norm) + WEIGHT_HOP * (100 - hop_norm)) / 100 ))
+    echo "$score"
+}
+
+# 收集候选路径（从拓扑文件读取所有 RE 节点）
+meshctl_collect_candidate_paths() {
+    local cap_ip=$(meshctl_get cap_ip)
+    local paths=""
+
+    # 简化：从拓扑文件读取节点（如果有 jq）
+    if command -v jq >/dev/null 2>&1 && [ -f "$MESHCTL_TOPO_FILE" ]; then
+        # 读取所有节点的 rssi/load/跳数（简化：跳数默认 1，实际需拓扑计算）
+        paths=$(jq -r '.nodes[] | select(.role == "re") | "\(.id) \(.rssi) \(.load)"' "$MESHCTL_TOPO_FILE" 2>/dev/null)
+    fi
+
+    # 如果没有拓扑，用本机探测（简化：假设 CAP 是唯一候选）
+    if [ -z "$paths" ]; then
+        local rssi=$(meshctl_collect_rssi_local)
+        paths="cap $rssi 0.3"
+    fi
+
+    echo "$paths"
+}
+
+# 采集本机 RSSI（用于探测 CAP 信号）
+meshctl_collect_rssi_local() {
+    local total=0
+    local count=0
+    for iface in $(iw dev 2>/dev/null | grep "^Interface" | awk '{print $2}'); do
+        local rssi=$(iw dev "$iface" station dump 2>/dev/null | grep "signal" | awk '{print $2}' | head -1)
+        if [ -n "$rssi" ]; then
+            total=$((total + rssi))
+            count=$((count + 1))
+        fi
+    done
+    [ "$count" -gt 0 ] && echo $((total / count)) || echo "-70"
+}
+
+# 选择最优路径
+meshctl_select_best_path() {
+    local best_path=""
+    local best_score=0
+    local current_path=$(meshctl_get_state "current_path")
+
+    # 收集候选路径并计算得分
+    while read -r path_id rssi load; do
+        [ -z "$path_id" ] && continue
+        local hop=1  # 简化：假设所有 RE 直连 CAP（跳数 1）
+        local score=$(meshctl_calc_path_score "$rssi" "$load" "$hop")
+
+        meshctl_log "candidate path: $path_id rssi=$rssi load=$load score=$score"
+
+        if [ "$score" -gt "$best_score" ]; then
+            best_score="$score"
+            best_path="$path_id"
+        fi
+    done <<EOF
+$(meshctl_collect_candidate_paths)
+EOF
+
+    # 滞回：只有新路径得分比当前路径高 HYSTERESIS_DB 以上才切换
+    if [ -n "$current_path" ] && [ "$current_path" != "$best_path" ]; then
+        local current_score=$(meshctl_calc_path_score $(echo "$(meshctl_collect_candidate_paths)" | grep "$current_path" | awk '{print $2, $3}') 1)
+        if [ $((best_score - current_score)) -lt "$HYSTERESIS_DB" ]; then
+            meshctl_log "hysteresis: current path $current_path score=$current_score, best $best_path score=$best_score, diff < $HYSTERESIS_DB, keep current"
+            best_path="$current_path"
+        fi
+    fi
+
+    echo "$best_path $best_score"
+}
+
+# 切换路径（简化：记录状态，实际切换需要 iw/hostapd 配置）
+meshctl_switch_path() {
+    local new_path="$1"
+    local current_path=$(meshctl_get_state "current_path")
+    local last_switch=$(meshctl_get_state "last_switch_time")
+    local now=$(date +%s)
+
+    # 最小切换间隔检查
+    if [ -n "$last_switch" ]; then
+        local elapsed=$((now - last_switch))
+        if [ "$elapsed" -lt "$MIN_SWITCH_INTERVAL" ]; then
+            meshctl_log "min switch interval: $elapsed < $MIN_SWITCH_INTERVAL, skip switch"
+            return 0
+        fi
+    fi
+
+    if [ "$new_path" != "$current_path" ]; then
+        meshctl_log "switching path: $current_path -> $new_path"
+        meshctl_set_state "current_path" "$new_path"
+        meshctl_set_state "last_switch_time" "$now"
+        # 实际切换需要重新连接 mesh 接口（iw dev mesh0 connect ...），这里只记录
+    else
+        meshctl_log "path unchanged: $new_path"
+    fi
+}
+
+# ============ 主函数 ============
 
 meshctl_topomon_main() {
     meshctl_state_init
@@ -22,8 +153,17 @@ meshctl_topomon_main() {
         return 0
     fi
 
-    # TODO: 实现 bestmac/best_hop/best_rate 选路 + 父子树 + 环路检测
-    meshctl_log "meshctl-topomon ready (placeholder)"
+    # 定期选路（每 30s）
+    while true; do
+        local result=$(meshctl_select_best_path)
+        local best_path=$(echo "$result" | awk '{print $1}')
+        local best_score=$(echo "$result" | awk '{print $2}')
+
+        meshctl_log "best path: $best_path score=$best_score"
+        meshctl_switch_path "$best_path"
+
+        sleep 30
+    done
 }
 
 meshctl_topomon_main "$@"
