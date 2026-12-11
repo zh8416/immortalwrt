@@ -128,13 +128,15 @@ meshctl_roam_main() {
 
     # 仅 RE 角色且启用漫游时运行
     if [ "$role" != "re" ]; then
-        meshctl_log "role is $role, not re; roam idle"
-        return 0
+        meshctl_log "role is $role, not re; roam idle (sleeping)"
+        # 不退出，sleep 保持进程存活，避免 procd 误判崩溃
+        while true; do sleep 3600; done
     fi
 
     if [ "$roam_enabled" != "1" ]; then
-        meshctl_log "roam disabled, idle"
-        return 0
+        meshctl_log "roam disabled, idle (sleeping)"
+        # 不退出，sleep 保持进程存活，避免 procd 误判崩溃
+        while true; do sleep 3600; done
     fi
 
     # 后台运行漫游主循环
