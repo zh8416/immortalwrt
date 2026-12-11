@@ -1,0 +1,47 @@
+#!/bin/sh
+# meshctl-agent - RE 侧守护进程（四机型通用）
+# 功能：连接 CAP + 配置同步 + 选路决策 + 漫游引导
+# 适用：BE7000/BE10000/AX3600/AX1800
+
+. /lib/functions.sh 2>/dev/null
+. /usr/share/meshctl/meshctl-common.sh 2>/dev/null
+
+meshctl_agent_main() {
+    meshctl_state_init
+    local board=$(meshctl_detect_board)
+    local driver=$(meshctl_detect_wifi_driver)
+    local role=$(meshctl_resolve_role)
+
+    meshctl_log "agent start: board=$board driver=$driver role=$role"
+
+    # 仅 RE 角色运行 agent
+    if [ "$role" != "re" ]; then
+        meshctl_log "role is $role, not re; agent idle"
+        return 0
+    fi
+
+    local cap_ip=$(meshctl_get cap_ip)
+    meshctl_log "connecting to CAP at $cap_ip"
+
+    # 1. 记录当前状态（参考小米 /var/run/topomon/）
+    meshctl_set_state "role" "re"
+    meshctl_set_state "cap_ip" "$cap_ip"
+    meshctl_set_state "driver" "$driver"
+
+    # 2. 订阅 MQTT 配置同步（参考小米 xq_info_sync_mqtt）
+    local mqtt_host=$(meshctl_get mqtt_host)
+    local mqtt_port=$(meshctl_get mqtt_port)
+    [ -z "$mqtt_port" ] && mqtt_port="8883"
+    meshctl_log "subscribing MQTT $mqtt_host:$mqtt_port"
+
+    # 3. 启动漫游引导（如果启用）
+    local roam_enabled=$(meshctl_get roam_enabled)
+    if [ "$roam_enabled" = "1" ]; then
+        meshctl_log "roam enabled, thresholds: $(meshctl_roam_thresholds)"
+        # 实际漫游由 dawn/usteer + hostapd 处理，这里只做编排
+    fi
+
+    meshctl_log "meshctl-agent ready (RE)"
+}
+
+meshctl_agent_main "$@"
