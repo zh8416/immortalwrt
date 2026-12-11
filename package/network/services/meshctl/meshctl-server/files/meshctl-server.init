@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+# meshctl-server init script (CAP)
+START=90
+STOP=10
+
+start() {
+    /usr/sbin/meshctl-server
+}
+
+stop() {
+    meshctl_log "server stop"
+}
