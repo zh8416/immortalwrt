@@ -25,7 +25,7 @@ define Package/meshctl-server
   CATEGORY:=Network
   SUBMENU:=Mesh
   TITLE:=meshctl CAP server (config分发+拓扑汇总)
-  DEPENDS:=meshctl-common +mosquitto-ssl +jsoncpp
+  DEPENDS:=meshctl-common +mosquitto-ssl +libjson-c
 endef
 
 define Package/meshctl-agent
@@ -33,7 +33,7 @@ define Package/meshctl-agent
   CATEGORY:=Network
   SUBMENU:=Mesh
   TITLE:=meshctl RE agent (配置同步+选路+漫游)
-  DEPENDS:=meshctl-common +mosquitto-client-ssl +jsoncpp
+  DEPENDS:=meshctl-common +mosquitto-client-ssl +libjson-c
 endef
 
 define Package/meshctl-roam

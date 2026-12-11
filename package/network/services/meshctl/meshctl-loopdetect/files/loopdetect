@@ -1,0 +1,19 @@
+#!/bin/sh
+# meshctl-loopdetect - 防环检测守护进程（抄小米 wire_loop_detect）
+# 四机型通用：BE7000/BE10000/AX3600/AX1800
+# 功能：检测环路，关开接口防环
+
+. /lib/functions.sh 2>/dev/null
+. /usr/share/meshctl/meshctl-common.sh 2>/dev/null
+
+meshctl_loopdetect_main() {
+    meshctl_state_init
+    local board=$(meshctl_detect_board)
+    meshctl_log "loopdetect start: board=$board"
+
+    # TODO: 实现环路检测（读链路状态，关开接口）
+    # 小米 wire_loop_detect 读 /proc/enid/loop_detect，loop detected 时 power off/on interface
+    meshctl_log "meshctl-loopdetect ready (placeholder)"
+}
+
+meshctl_loopdetect_main "$@"

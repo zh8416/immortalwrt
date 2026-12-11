@@ -1,0 +1,29 @@
+#!/bin/sh
+# meshctl-topomon - 选路决策守护进程（抄小米 topomon 逻辑）
+# 四机型通用：BE7000/BE10000/AX3600/AX1800
+# 功能：按 bestmac/best_hop/best_rate 选最优上行 + 父子树 + 环路检测
+
+. /lib/functions.sh 2>/dev/null
+. /usr/share/meshctl/meshctl-common.sh 2>/dev/null
+
+# RSSI 阈值（参考小米 topomon_action.sh）
+RSSI_THRESHOLD_FAR=-70
+RSSI_THRESHOLD_NEAR=-50
+
+meshctl_topomon_main() {
+    meshctl_state_init
+    local board=$(meshctl_detect_board)
+    local role=$(meshctl_resolve_role)
+    meshctl_log "topomon start: board=$board role=$role"
+
+    # 仅 RE 角色运行选路
+    if [ "$role" != "re" ]; then
+        meshctl_log "role is $role, not re; topomon idle"
+        return 0
+    fi
+
+    # TODO: 实现 bestmac/best_hop/best_rate 选路 + 父子树 + 环路检测
+    meshctl_log "meshctl-topomon ready (placeholder)"
+}
+
+meshctl_topomon_main "$@"
