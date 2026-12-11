@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+# meshctl-agent init script (RE)
+START=90
+STOP=10
+
+start() {
+    /usr/sbin/meshctl-agent
+}
+
+stop() {
+    meshctl_log "agent stop"
+}
