@@ -13,7 +13,6 @@
           "discover",
           "roam_log",
           "get_backhaul",
-          "appctl_status",
           "ban_list",
           "offload_status",
           "get_wifi",
@@ -21,9 +20,14 @@
         ],
         "service": [
           "list"
-        ],
-        "rc": [
-          "list"
+        ]
+      },
+      "rc": [
+        "list"
+      ],
+      "file": {
+        "/etc/wifiroam_topomap.json": [
+          "read"
         ]
       }
     },
@@ -38,8 +42,6 @@
           "set_backhaul",
           "pair",
           "unpair",
-          "set_appctl",
-          "set_app_policy",
           "set_ban",
           "ban_set",
           "ban_del",
@@ -47,9 +49,14 @@
           "set_wifi",
           "set_guest",
           "wake"
-        ],
-        "rc": [
-          "init"
+        ]
+      },
+      "rc": [
+        "init"
+      ],
+      "file": {
+        "/etc/wifiroam_topomap.json": [
+          "write"
         ]
       }
     }

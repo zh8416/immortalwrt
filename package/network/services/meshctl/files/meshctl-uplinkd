@@ -41,6 +41,7 @@ MESH_IF=""
 NOIP_LIMIT=15          # 连续多少秒没有 IPv4 触发自愈
 NOIP_RETRY_GAP=45      # 两次自愈动作的最小间隔，避免反复 ifup 打断 DHCP
 BOOT_GRACE=60          # 启动后多少秒内不做自愈（开机时 br-lan 本来就要等 DHCP）
+PEER_TIMEOUT=45        # mesh 在桥内但对端为 0 持续多少秒后重建无线
 # 兜底地址：连续自愈失败时挂上，保证还能 SSH 进去排查；DHCP 恢复后自动移除。
 # CAP 的 DHCP 池是 .100~.249，所以取 .250。
 # 必须用 /24 而不是 /32：地址被删掉时 192.168.1.0/24 的直连路由会一起消失，
@@ -141,10 +142,28 @@ wired_up() {
 
 in_bridge() { [ -n "$MESH_IF" ] && [ -e "/sys/class/net/$BR/brif/$MESH_IF" ]; }
 
+# mesh 对端数量（0 = 没连上 CAP）
+mesh_peers() {
+    [ -n "$MESH_IF" ] || { echo 0; return; }
+    iw dev "$MESH_IF" station dump 2>/dev/null | grep -c "^Station "
+}
+
+# 关掉回程口的 hairpin。
+# mesh 口和 AP 口同挂在 br-lan 上时，hairpin 会把广播/组播从 mesh 口再回灌一遍，
+# 造成重复帧、FDB 抖动，严重时冲掉下挂终端的 DHCP。
+# （参考 wifiroam 2026-12-12 的 fix: turn off bridge hairpin on the WDS port）
+hairpin_off() {
+    local f="/sys/class/net/$MESH_IF/brport/hairpin_mode"
+    [ -e "$f" ] || return 0
+    [ "$(cat "$f" 2>/dev/null)" = "0" ] && return 0
+    echo 0 > "$f" 2>/dev/null && log "hairpin off on $MESH_IF"
+}
+
 log "daemon start (br=$BR)"
 
 START_TS=$(date +%s)
 last_wifi_try=0
+last_peer_ok=0
 while true; do
     # mesh 接口可能因 radio reload 重建，定期重探
     if [ -z "$MESH_IF" ] || [ ! -e "/sys/class/net/$MESH_IF" ]; then
@@ -175,9 +194,31 @@ while true; do
             brctl addif "$BR" "$MESH_IF" 2>/dev/null
             if in_bridge; then
                 log "wired down -> addif $MESH_IF"
+                hairpin_off
             else
                 log "ERROR: addif $MESH_IF failed"
             fi
+        fi
+
+        # ---- 对端看门狗 ----
+        # 有线已断、mesh 已入桥，但对端为 0：说明桥里挂着一个没有链路的接口，
+        # 数据面其实是断的（表现为"能 SSH 进 CAP，但 ping 不通 RE"）。
+        # 连续 45s 没对端就重建一次无线；60s 内只做一次，避免反复重启射频。
+        if in_bridge; then
+            now=$(date +%s)
+            if [ "$(mesh_peers)" -gt 0 ]; then
+                last_peer_ok=$now
+            elif [ $((now - last_peer_ok)) -ge $PEER_TIMEOUT ]; then
+                if [ $((now - last_wifi_try)) -ge $WIFI_RETRY_GAP ]; then
+                    age=$((now - last_peer_ok))
+                    last_wifi_try=$now
+                    last_peer_ok=$now
+                    log "WARN: mesh 在桥内但对端为 0 已 ${age}s -> wifi up 重建"
+                    wifi up >/dev/null 2>&1
+                fi
+            fi
+        else
+            last_peer_ok=$(date +%s)
         fi
     fi
     # ---- 地址自愈 ----

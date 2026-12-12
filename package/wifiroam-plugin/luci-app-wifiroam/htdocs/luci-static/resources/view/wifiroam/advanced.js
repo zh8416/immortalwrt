@@ -23,7 +23,6 @@ return view.extend({
         return Promise.all([
             wr.safeCall('get_roam'),
             wr.safeCall('status'),
-            wr.safeCall('appctl_status'),
         ]);
     },
     hydrate: function () {
@@ -54,6 +53,10 @@ return view.extend({
                 return _('FT-capable encryption (WPA2-PSK/WPA3-SAE)') + ' — ' + (c.info || '');
             case 'role':
                 return _('This device is the main AP (CAP)') + ' — ' + (c.info || '');
+            case 'backhaul_mode':
+                return _('Wireless backhaul mode') + ' — ' + (c.info || '');
+            case 'backhaul_channel':
+                return _('Backhaul channel') + ' — ' + (c.info || '');
         }
         return c.id + ' — ' + (c.info || '');
     },
@@ -176,7 +179,10 @@ return view.extend({
     },
     renderApplyResults: function (res) {
         if (!res || !res.results)
-            return E('div', { class: 'wr-hint' }, _('No configuration has been applied yet.'));
+            return E('div', { class: 'cbi-section wr-empty-card' }, [
+                E('h3', {}, _('Last Apply Result')),
+                E('div', { class: 'wr-hint' }, _('No configuration has been applied yet.')),
+            ]);
         var pending = 0;
         var rows = res.results.map(function (r) {
             var s = this.resultCell(r);
@@ -191,6 +197,7 @@ return view.extend({
         if (pending) head += ' — ' + _('%d AP(s) still pending').format(pending);
         return E('div', { class: 'cbi-section' }, [
             E('h3', {}, head),
+            this.resultsSourceHint(),
             E(
                 'table',
                 { class: 'table cbi-section-table' },
@@ -203,6 +210,10 @@ return view.extend({
                 ].concat(rows),
             ),
         ]);
+    },
+    resultsSourceHint: function () {
+        if (!this.st || !this.st.results_from_cap) return '';
+        return E('div', { class: 'wr-hint' }, _('Results reported by the main AP.'));
     },
     renderApply: function () {
         var box = document.getElementById('wr-apply');
@@ -219,7 +230,10 @@ return view.extend({
     },
     renderBackhaulResults: function (res) {
         if (!res || !res.results)
-            return E('div', { class: 'wr-hint' }, _('No configuration has been applied yet.'));
+            return E('div', { class: 'cbi-section wr-empty-card' }, [
+                E('h3', {}, _('Backhaul Apply Result')),
+                E('div', { class: 'wr-hint' }, _('No configuration has been applied yet.')),
+            ]);
         var pending = 0;
         var self = this;
         var rows = res.results.map(function (r) {
@@ -233,8 +247,9 @@ return view.extend({
         });
         var head = _('Backhaul Apply Result') + ' (v' + (res.ver || '?') + ')';
         if (pending) head += ' — ' + _('%d AP(s) still pending').format(pending);
-        return E('div', {}, [
-            E('h4', {}, head),
+        return E('div', { class: 'cbi-section' }, [
+            E('h3', {}, head),
+            self.resultsSourceHint(),
             E(
                 'table',
                 { class: 'table cbi-section-table' },
@@ -284,6 +299,7 @@ return view.extend({
         return wr
             .call('set_backhaul', {
                 enabled: e.bhEnable.checked,
+                mode: e.bhMode ? e.bhMode.value || 'auto' : 'auto',
                 ssid: ssid,
                 key: key,
                 device: e.bhDev.value || '',
@@ -292,7 +308,9 @@ return view.extend({
                 if (!res || !res.ok) {
                     wr.notify(
                         'danger',
-                        _('Apply failed') + ': ' + ((res && res.error) || _('request rejected')),
+                        _('Apply failed') +
+                            ': ' +
+                            ((res && (res.reason || res.error)) || _('request rejected')),
                     );
                     return;
                 }
@@ -339,6 +357,30 @@ return view.extend({
         var self = this;
         var src = (this.bh && this.bh.backhaul) || (this.st && this.st.backhaul) || {};
         var radios = (this.bh && this.bh.radios) || [];
+        var caps = (this.bh && this.bh.caps) || {};
+        var cc = caps.caps || {};
+        function capOk(m) {
+            return !!(cc[m] && cc[m].ok);
+        }
+        function capText(m) {
+            return (cc[m] && cc[m].reason) || _('Unavailable');
+        }
+        // 无线回程只保留 WDS：relayd 已移除，802.11s 仅保留手动写入。
+        var MODES = ['wds'];
+        function autoMode() {
+            if (!caps.wireless) return 'wired_only';
+            if (capOk('wds')) return 'wds';
+            return 'wired_only';
+        }
+        function modeLabel(m) {
+            return (
+                {
+                    mesh: _('802.11s Mesh'),
+                    wds: _('WDS'),
+                    wired_only: _('Wired only'),
+                }[m] || m
+            );
+        }
         var bhEnable = E('input', { type: 'checkbox', class: 'wr-switch-input' });
         bhEnable.checked = !!src.enabled;
         var bhSsid = E('input', {
@@ -373,37 +415,76 @@ return view.extend({
             ),
         );
         bhDev.value = src.device || '';
+
+        // 只列出本机确实可用的方式，不可用的直接不显示（避免出现灰色选项）。
+        // WDS 允许手动强制：能力探测标 risky/未通过时仍展示，
+        // 由应用后的数据面自检决定是否降级。
+        var available = MODES.filter(function (m) {
+            return capOk(m) || (m === 'wds' && caps.wireless);
+        });
+        var modeOpts = [ E('option', { value: 'auto' }, _('Auto (recommended)')) ];
+        available.forEach(function (m) {
+            modeOpts.push(E('option', { value: m }, modeLabel(m)));
+        });
+        var bhMode = E('select', { class: 'cbi-input-select' }, modeOpts);
+        var wanted = src.mode || 'auto';
+        if (wanted !== 'auto' && available.indexOf(wanted) < 0) wanted = 'auto';
+        bhMode.value = wanted;
+
+        var descEl = E('div', { class: 'wr-hint' });
+        var modeHint = E('div', { class: 'wr-hint' });
+        function refreshMode() {
+            var m = bhMode.value;
+            var am = autoMode();
+            if (m === 'auto')
+                modeHint.textContent =
+                    _('Detected mode') + ': ' + modeLabel(am) +
+                    (cc[am] ? ' — ' + capText(am) : ' — ' + _('Wired backhaul only'));
+            else modeHint.textContent = capText(m);
+            var desc =
+                m === 'mesh'
+                    ? _('Mesh backhaul: both ends must use the same channel and subnet; 802.11r is supported; single-hop throughput is roughly halved.')
+                    : m === 'wds'
+                      ? _('WDS backhaul: the main AP runs an AP (WDS) interface and sub APs join as Client (WDS); both ends enable 4-address frames. Sub APs with a working cable automatically pause the wireless uplink to avoid L2 loops. Saving restarts Wi-Fi briefly.')
+                      : m === 'wired_only'
+                        ? _('This device has no usable wireless backhaul; use a wired uplink.')
+                        : _('Automatically picks WDS → Wired only based on runtime capabilities. Saving restarts Wi-Fi briefly.');
+            descEl.textContent = desc;
+        }
+        bhMode.addEventListener('change', refreshMode);
+        refreshMode();
+
         var saveBtn = E(
             'button',
             { class: 'btn cbi-button-positive', click: L.bind(this.applyBackhaul, this) },
             _('Save & Apply'),
         );
-        var panel = E('div', { class: 'cbi-section' }, [
-            E('h3', {}, _('Wireless Backhaul')),
-            E(
-                'div',
-                { class: 'wr-hint' },
-                _(
-                    'Creates a hidden WDS backhaul SSID on the main AP and a client uplink on sub APs. ' +
-                        'Sub APs with a working cable automatically pause the wireless uplink to avoid L2 loops. ' +
-                        'Saving restarts Wi-Fi briefly.',
-                ),
-            ),
+        var rowsEl = E('div', {}, [
             E('div', { class: 'wr-form-row' }, [
                 E('label', {}, [bhEnable, ' ', _('Enable wireless backhaul')]),
+            ]),
+            E('div', { class: 'wr-form-row' }, [
+                E('label', {}, _('Backhaul mode')),
+                bhMode,
+                modeHint,
             ]),
             E('div', { class: 'wr-form-row' }, [E('label', {}, _('Backhaul SSID')), bhSsid]),
             E('div', { class: 'wr-form-row' }, [E('label', {}, _('Backhaul key')), bhKey]),
             E('div', { class: 'wr-form-row' }, [E('label', {}, _('Backhaul radio')), bhDev]),
             isCap ? E('div', {}, [saveBtn]) : '',
-            E(
-                'div',
-                { id: 'wr-bh-apply' },
-                this.renderBackhaulResults(this.st && this.st.last_backhaul),
-            ),
         ]);
+        var panel = E('div', { class: 'cbi-section' }, [
+            E('h3', {}, _('Wireless Backhaul')),
+            descEl,
+            rowsEl,
+        ]);
+        if (caps.wireless === false) {
+            rowsEl.style.display = 'none';
+            descEl.textContent = _('No wireless radio detected; only wired backhaul is available.');
+        }
         this.els = this.els || {};
         this.els.bhEnable = bhEnable;
+        this.els.bhMode = bhMode;
         this.els.bhSsid = bhSsid;
         this.els.bhKey = bhKey;
         this.els.bhDev = bhDev;
@@ -532,136 +613,23 @@ return view.extend({
             var sb = document.getElementById('wr-status');
             if (sb) dom.content(sb, wr.statusBar(st));
             self.renderApply();
+            self.renderBackhaulApply();
         });
-    },
-    // ---- App recognition & statistics ----
-    renderAppctlPanel: function (isCap) {
-        var self = this;
-        var ac = this.appctl || {};
-        var usable = isCap && ac.ok && ac.enabled === true;
-        var cb = E('input', { type: 'checkbox', class: 'wr-switch-input' });
-        cb.checked = ac.enhanced === true;
-        var stCb = E('input', { type: 'checkbox', class: 'wr-switch-input' });
-        stCb.checked = ac.strict === true;
-        var btn = E(
-            'button',
-            {
-                class: 'btn cbi-button-positive',
-                click: function () {
-                    wr.setBusy(btn, true, _('Applying...'));
-                    wr.call('set_appctl', {
-                        enabled: ac.enabled,
-                        enhanced: cb.checked,
-                        strict: stCb.checked ? '1' : '0',
-                    })
-                        .then(function (res) {
-                            wr.setBusy(btn, false);
-                            if (!res || !res.ok) {
-                                wr.notify(
-                                    'danger',
-                                    _('Failed') + ': ' + ((res && res.error) || 'unknown'),
-                                );
-                                return;
-                            }
-                            ac.enhanced = res.enhanced === true;
-                            ac.strict = res.strict === true;
-                            wr.notify(
-                                'success',
-                                cb.checked
-                                    ? _(
-                                          'Precise mode enabled. Hardware flow offload was suspended to keep counters complete.',
-                                      )
-                                    : _('Precise mode disabled. Reverted to the lenient mode.'),
-                            );
-                        })
-                        .catch(function () {
-                            wr.setBusy(btn, false);
-                            wr.notify('danger', _('Failed') + ': ' + _('request rejected'));
-                        });
-                },
-            },
-            _('Save'),
-        );
-        var kids = [
-            E('h3', {}, _('App Recognition & Statistics')),
-            E('div', { class: 'wr-form-row' }, [
-                E('label', {}, [cb, ' ', _('Precise mode (recommended)')]),
-                E(
-                    'div',
-                    { class: 'wr-hint' },
-                    _(
-                        'Locks DNS egress to this router so apps cannot bypass recognition via built-in HTTPDNS/DoH/DoT; ' +
-                            'counts usage time only when a window has real traffic (idle keep-alives ignored); ' +
-                            'expires DNS-to-app mapping in 30 minutes to avoid stale CDN attribution; ' +
-                            'suspends hardware flow offload while enabled so traffic counters stay complete (restored on disable).',
-                    ),
-                ),
-            ]),
-            E('div', { class: 'wr-form-row' }, [
-                E('label', {}, [stCb, ' ', _('Strict enforcement')]),
-                E(
-                    'div',
-                    { class: 'wr-hint' },
-                    _(
-                        'For devices with blocked apps: drop QUIC (UDP 443) to force TCP/TLS fallback, ' +
-                            'block DNS queries that bypass this router, and block well-known DoH providers. ' +
-                            'Improves blocking accuracy at the cost of stricter traffic handling.',
-                    ),
-                ),
-            ]),
-            isCap ? E('div', {}, [btn]) : '',
-        ];
-        if (!usable) {
-            cb.disabled = true;
-            stCb.disabled = true;
-            btn.disabled = true;
-            kids.splice(
-                1,
-                0,
-                E(
-                    'div',
-                    { class: 'wr-hint' },
-                    !isCap
-                        ? _('App recognition can only be configured on the main AP.')
-                        : _('Enable "App Usage & Access Control" on the Clients page first.'),
-                ),
-            );
-        }
-        return E('div', { class: 'cbi-section' }, kids);
     },
     // ---- Page entry point ----
     render: function (data) {
         this.cfg = data[0];
         this.st = data[1] || {};
-        this.appctl = data[2] || null;
         var isCap = this.st.role === 'cap';
         window.setTimeout(L.bind(this.hydrate, this), 0);
-        var back = E('div', { class: 'wr-toolbar' }, [
-            E(
-                'a',
-                {
-                    class: 'btn cbi-button cbi-button-action',
-                    href: L.url('admin/wifiroam/settings'),
-                },
-                _('Back to Wireless Settings'),
-            ),
-            E(
-                'div',
-                { class: 'wr-hint' },
-                _(
-                    'Pre-flight checks and roaming settings are only needed for advanced multi-AP tuning.',
-                ),
-            ),
-        ]);
         if (!this.cfg) {
-            return E('div', {}, [
+            return E('div', { class: 'wr-page' }, [
                 wr.css(),
-                E('h2', {}, _('Wireless Settings') + ' - ' + _('Advanced Settings')),
                 E(
                     'div',
                     { class: 'alert-message danger' },
                     _(
-                        'Cannot reach wifiroamd. Start the service on the Wireless Settings page, then reload this page.',
+                        'Cannot reach wifiroamd. Start the service on the Home page, then reload this page.',
                     ),
                 ),
             ]);
@@ -675,7 +643,7 @@ return view.extend({
                 'div',
                 { class: 'alert-message warning' },
                 _('Roaming can only be configured on the main AP (CAP). This device has role: ') +
-                    (this.st.role || '-'),
+                    wr.roleText(this.st.role),
             );
         var enableCb = E('input', { type: 'checkbox', class: 'wr-switch-input' });
         enableCb.checked = !!roam.enabled;
@@ -843,21 +811,33 @@ return view.extend({
         };
         if (!isCap) wr.setFormDisabled(form, true);
         poll.add(L.bind(this.pollStatus, this), 15);
-        return E('div', { id: 'wr-adv' }, [
+        return E('div', { id: 'wr-adv', class: 'wr-page' }, [
             wr.css(),
-            E('h2', {}, _('Wireless Settings') + ' - ' + _('Advanced Settings')),
-            back,
             E('div', { id: 'wr-status' }, wr.statusBar(this.st || {})),
             notice,
             E('div', { id: 'wr-pre' }, this.renderChecklist()),
-            form,
-            this.renderAppctlPanel(isCap),
-            E('div', { id: 'wr-apply' }, this.renderApplyResults(this.st.last_apply)),
-            E(
-                'div',
-                { id: 'wr-bh' },
-                E('div', { class: 'wr-hint' }, _('Loading wireless backhaul settings...')),
-            ),
+            E('div', { class: 'wr-two-col' }, [
+                E('div', { class: 'wr-col' }, [
+                    form,
+                    E('div', { id: 'wr-apply' }, this.renderApplyResults(this.st.last_apply)),
+                ]),
+                E('div', { class: 'wr-col' }, [
+                    E(
+                        'div',
+                        { id: 'wr-bh' },
+                        E(
+                            'div',
+                            { class: 'wr-hint' },
+                            _('Loading wireless backhaul settings...'),
+                        ),
+                    ),
+                    E(
+                        'div',
+                        { id: 'wr-bh-apply' },
+                        this.renderBackhaulResults(this.st.last_backhaul),
+                    ),
+                ]),
+            ]),
         ]);
     },
     handleSaveApply: null,

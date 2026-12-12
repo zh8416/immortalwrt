@@ -10,6 +10,7 @@
 'require ui';
 'require poll';
 'require dom';
+'require fs';
 'require wifiroam.common as wr';
 'require wifiroam.oui as oui';
 'require wifiroam.logos as logos';
@@ -32,17 +33,17 @@ var LAY = {
 };
 var THEMES = {
     classic: {
-        label: '经典',
-        ap: 'icon',
-        client: 'card',
-        linkTop: 86,
+        label: 'Classic',
+        ap: 'card',
+        client: 'badge',
+        linkTop: 52,
         apG: ['#ffffff', '#e3edfb'],
         capG: ['#ffffff', '#dff2e3'],
         apStroke: '#1565c0',
         capStroke: '#2e7d32',
     },
     map: {
-        label: '拓扑地图',
+        label: 'Map',
         ap: 'card',
         client: 'badge',
         linkTop: 52,
@@ -51,18 +52,9 @@ var THEMES = {
         apStroke: '#3f9e8a',
         capStroke: '#7a5cf0',
     },
-    dark: {
-        label: '深色',
-        ap: 'icon',
-        client: 'card',
-        linkTop: 86,
-        apG: ['#1b2c46', '#122036'],
-        capG: ['#133a2b', '#0f2b21'],
-        apStroke: '#4b7fbf',
-        capStroke: '#3fae8f',
-    },
     minimal: {
-        label: '极简',
+        label: 'Minimal',
+        minimal: true,
         ap: 'icon',
         client: 'card',
         linkTop: 86,
@@ -72,7 +64,31 @@ var THEMES = {
         capStroke: '#9bd0b6',
     },
 };
-var THEME_IDS = ['classic', 'map', 'dark', 'minimal'];
+var THEME_IDS = ['classic', 'map', 'minimal'];
+var FLOORPLAN_FILE = '/etc/wifiroam_topomap.json';
+var FLOORPLAN_KEY = 'wr.topomap';
+var FLOORPLAN_MAX_SIDE = 1600;
+function themeColor(names, fallback) {
+    var cs = window.getComputedStyle(document.documentElement);
+    for (var i = 0; i < names.length; i++) {
+        var value = cs.getPropertyValue(names[i]);
+        if (value && value.trim()) return value.trim();
+    }
+    return fallback;
+}
+function resolveTheme(id) {
+    var base = THEMES[id] || THEMES.classic;
+    var bg = themeColor(['--wr-bg', '--background-color-high', '--surface-color'], '#fff');
+    var soft = themeColor(
+        ['--wr-bg-soft', '--background-color-medium', '--surface-muted'],
+        '#f5f5f5',
+    );
+    var th = {};
+    for (var key in base) th[key] = base[key];
+    th.apG = [bg, soft];
+    th.capG = [bg, soft];
+    return th;
+}
 var ROUTER_ART = [
     {
         name: 'Super Gateway S20P',
@@ -138,6 +154,7 @@ var EVENT_TEXT = {
     client_join: _('Client joined'),
     client_leave: _('Client left'),
     roam_move: _('Roamed'),
+    roam_ping: _('Roam latency'),
     roam_steer: _('Steering requested'),
     roam_kick: _('Forced reconnect'),
     ap_online: _('AP online'),
@@ -160,7 +177,54 @@ function svg(tag, attrs, text) {
     if (text != null) n.textContent = text;
     return n;
 }
+var ICON_KINDS = {
+    phone: 1,
+    tablet: 1,
+    laptop: 1,
+    tv: 1,
+    speaker: 1,
+    camera: 1,
+    router: 1,
+    printer: 1,
+    nas: 1,
+    iot: 1,
+    aircon: 1,
+    fridge: 1,
+    cooker: 1,
+    water_heater: 1,
+    washer: 1,
+    fan: 1,
+    purifier: 1,
+    vacuum: 1,
+    doorbell: 1,
+    wired: 1,
+    generic: 1,
+};
+var ICON_LABELS = {
+    phone: _('Phone'),
+    tablet: _('Tablet'),
+    laptop: _('Laptop'),
+    tv: _('TV'),
+    speaker: _('Speaker'),
+    camera: _('Camera'),
+    router: _('Router'),
+    printer: _('Printer'),
+    nas: _('NAS'),
+    iot: _('Smart home'),
+    aircon: _('Air conditioner'),
+    fridge: _('Refrigerator'),
+    cooker: _('Rice cooker'),
+    water_heater: _('Water heater'),
+    washer: _('Washing machine'),
+    fan: _('Fan'),
+    purifier: _('Air purifier'),
+    vacuum: _('Robot vacuum'),
+    doorbell: _('Doorbell'),
+    wired: _('Wired'),
+    generic: _('Generic'),
+};
 function deviceKind(n) {
+    if (n.icon && ICON_KINDS[n.icon]) return n.icon;
     var c = n.conn || {};
     var v = wr.vendorOf(n.mac, (n.hostname || '') + ' ' + (n.name || ''));
     var kind = wr.kindOf(v && v.name, (n.name || '') + ' ' + (n.hostname || ''));
@@ -202,87 +266,6 @@ function clientKey(n) {
     if (/^g[0-9a-f]{12}$/.test(id)) return id;
     return id.replace(/[^0-9a-f]/g, '');
 }
-var APP_ICONS = {
-    wechat: 'wechat',
-    qq: 'qq',
-    douyin: 'douyin',
-    kuaishou: 'kuaishou',
-    bilibili: 'bilibili',
-    xiaohongshu: 'xiaohongshu',
-    weibo: 'weibo',
-    taobao: 'taobao',
-    iqiyi: 'iqiyi',
-    netease_music: 'netease_music',
-    youku: 'youku',
-    mgtv: 'mgtv',
-    zhihu: 'zhihu',
-    toutiao: 'toutiao',
-    xigua: 'xigua',
-    jd: 'jd',
-    pinduoduo: 'pinduoduo',
-    meituan: 'meituan',
-    eleme: 'eleme',
-    dingtalk: 'dingtalk',
-    baidu: 'baidu',
-    ximalaya: 'ximalaya',
-    huya: 'huya',
-    douyu: 'douyu',
-    mihoyo: 'mihoyo',
-    kugou: 'kugou',
-};
-var CAT_ORDER = [
-    'video',
-    'live',
-    'social',
-    'shop',
-    'music',
-    'news',
-    'office',
-    'game',
-    'web',
-    'iot',
-];
-var CAT_NAME = {
-    video: _('Video'),
-    live: _('Live'),
-    social: _('Social'),
-    shop: _('Shopping'),
-    music: _('Music'),
-    news: _('News'),
-    office: _('Office'),
-    game: _('Games'),
-    web: _('Web'),
-    iot: _('Smart Home'),
-};
-function appIcon(id) {
-    var file = APP_ICONS[id];
-    if (!file) return null;
-    return E('img', {
-        class: 'wr-app-ico',
-        src: L.resource('wifiroam/apps/' + file + '.png'),
-        alt: '',
-        'aria-hidden': 'true',
-        style:
-            'width:18px;height:18px;border-radius:4px;object-fit:contain;' +
-            'flex:0 0 18px;display:inline-block;vertical-align:middle',
-    });
-}
-function appCell(id, name, live) {
-    return E(
-        'div',
-        {
-            class: 'wr-app-cell',
-            style: 'display:flex;align-items:center;gap:0.45em;white-space:nowrap',
-        },
-        [
-            appIcon(id),
-            live
-                ? E('span', { class: 'wr-app-live', title: _('In use'), style: 'flex:0 0 7px' })
-                : null,
-            E('span', { class: 'wr-app-name', style: 'line-height:1.35' }, name),
-        ],
-    );
-}
 return view.extend({
     topo: null,
     status: null,
@@ -290,14 +273,17 @@ return view.extend({
     modalOpen: false,
     collapsed: {},
     fetchSeq: 0,
-    appctlReq: 0,
-    appctlSaving: 0,
+    floorplan: null,
+    floorplanLoaded: false,
+    floorplanLoading: null,
+    _mapDrag: false,
+    _mapDragPos: null,
+    _mapSaveTimer: null,
     load: function () {
         return Promise.all([
             safeCall('topology'),
             safeCall('status'),
             safeCall('roam_log', { limit: 60 }),
-            safeCall('appctl_status'),
         ]);
     },
     fetch: function () {
@@ -309,12 +295,7 @@ return view.extend({
                 this.topo = res[0];
                 this.status = res[1];
                 this.logs = (res[2] && res[2].events) || [];
-                if (!this.appctlSaving) this.appctl = res[3] || null;
                 this.redraw();
-                if (this._appRedraw && document.querySelector('.wr-appctl')) this._appRedraw();
-                if (this._statsRedraw && document.querySelector('.wr-stats')) this._statsRedraw();
-                if (this._ratesRedraw && document.querySelector('.wr-dev-rates'))
-                    this._ratesRedraw();
                 var ts = document.getElementById('wr-refresh-ts');
                 if (ts)
                     ts.textContent = _('Updated') + ' ' + wr.fmtTime(Math.floor(Date.now() / 1000));
@@ -653,6 +634,57 @@ return view.extend({
         var isCap = a.role === 'cap';
         var accent = color || (isCap ? '#2e7d32' : '#1565c0');
         this.routerArt(g, p.x, p.y + 2, 0.92, a, isCap, accent, true);
+    },
+    minimalApIcon: function (g, p, a, color) {
+        var isCap = a.role === 'cap';
+        var accent = color || (isCap ? '#2e7d32' : '#1565c0');
+        var art = svg('g', { class: 'wr-ap-art wr-ap-minimal' });
+        art.appendChild(svg('title', {}, a.model || (isCap ? 'CAP' : 'AP')));
+        art.appendChild(
+            svg('rect', {
+                class: 'wr-min-body',
+                x: p.x - 17,
+                y: p.y - 6,
+                width: 34,
+                height: 13,
+                rx: 4,
+            }),
+        );
+        [-11, -5, 5, 11].forEach(function (dx) {
+            art.appendChild(
+                svg('line', {
+                    class: 'wr-min-antenna',
+                    x1: p.x + dx,
+                    y1: p.y - 6,
+                    x2: p.x + dx * 1.25,
+                    y2: p.y - 15,
+                }),
+            );
+        });
+        art.appendChild(
+            svg('circle', { class: 'wr-min-dot', cx: p.x + 10, cy: p.y + 0.5, r: 1.6 }),
+        );
+        art.appendChild(
+            svg('circle', {
+                class: 'wr-min-badge' + (isCap ? ' wr-min-cap' : ''),
+                cx: p.x - 18,
+                cy: p.y - 9,
+                r: 7,
+                fill: accent,
+            }),
+        );
+        art.appendChild(
+            svg(
+                'text',
+                {
+                    class: 'wr-min-badge-text',
+                    x: p.x - 18,
+                    y: p.y - 6,
+                },
+                isCap ? 'C' : 'S',
+            ),
+        );
+        g.appendChild(art);
     },
     glyph: function (g, x, y, kind) {
         var box = { fill: '#eceff1', stroke: '#546e7a', 'stroke-width': 1.6 };
@@ -1068,6 +1100,344 @@ return view.extend({
                     );
                 });
                 break;
+            case 'aircon':
+                g.appendChild(
+                    svg('rect', {
+                        x: x - 12,
+                        y: y - 7,
+                        width: 24,
+                        height: 10,
+                        rx: 3,
+                        fill: box.fill,
+                        stroke: box.stroke,
+                        'stroke-width': 1.6,
+                    }),
+                );
+                g.appendChild(
+                    svg('line', {
+                        x1: x - 8,
+                        y1: y - 2,
+                        x2: x + 8,
+                        y2: y - 2,
+                        stroke: plate.stroke,
+                        'stroke-width': 1.2,
+                    }),
+                );
+                [-7, -1, 5].forEach(function (dx) {
+                    g.appendChild(
+                        svg('path', {
+                            d: 'M ' + (x + dx) + ' ' + (y + 5) + ' q 2 3 0 6',
+                            fill: 'none',
+                            stroke: '#4fc3f7',
+                            'stroke-width': 1.3,
+                            'stroke-linecap': 'round',
+                        }),
+                    );
+                });
+                break;
+            case 'fridge':
+                g.appendChild(
+                    svg('rect', {
+                        x: x - 8,
+                        y: y - 12,
+                        width: 16,
+                        height: 24,
+                        rx: 3,
+                        fill: box.fill,
+                        stroke: box.stroke,
+                        'stroke-width': 1.6,
+                    }),
+                );
+                g.appendChild(
+                    svg('line', {
+                        x1: x - 5,
+                        y1: y - 1,
+                        x2: x + 5,
+                        y2: y - 1,
+                        stroke: plate.stroke,
+                        'stroke-width': 1.2,
+                    }),
+                );
+                g.appendChild(
+                    svg('line', {
+                        x1: x + 5,
+                        y1: y - 9,
+                        x2: x + 5,
+                        y2: y - 4,
+                        stroke: box.stroke,
+                        'stroke-width': 1.2,
+                    }),
+                );
+                g.appendChild(
+                    svg('line', {
+                        x1: x + 5,
+                        y1: y + 2,
+                        x2: x + 5,
+                        y2: y + 7,
+                        stroke: box.stroke,
+                        'stroke-width': 1.2,
+                    }),
+                );
+                break;
+            case 'cooker':
+                g.appendChild(
+                    svg('rect', {
+                        x: x - 9,
+                        y: y - 4,
+                        width: 18,
+                        height: 11,
+                        rx: 3,
+                        fill: box.fill,
+                        stroke: box.stroke,
+                        'stroke-width': 1.6,
+                    }),
+                );
+                g.appendChild(
+                    svg('path', {
+                        d: 'M ' + (x - 8) + ' ' + (y - 6) + ' Q ' + x + ' ' + (y - 11) + ' ' + (x + 8) + ' ' + (y - 6),
+                        fill: 'none',
+                        stroke: box.stroke,
+                        'stroke-width': 1.4,
+                    }),
+                );
+                [-12, 12].forEach(function (dx) {
+                    g.appendChild(
+                        svg('line', {
+                            x1: x + (dx < 0 ? -12 : 9),
+                            y1: y - 1,
+                            x2: x + (dx < 0 ? -9 : 12),
+                            y2: y - 1,
+                            stroke: box.stroke,
+                            'stroke-width': 1.5,
+                            'stroke-linecap': 'round',
+                        }),
+                    );
+                });
+                [-3, 2].forEach(function (dx) {
+                    g.appendChild(
+                        svg('path', {
+                            d: 'M ' + (x + dx) + ' ' + (y - 9) + ' q -2 -3 0 -5',
+                            fill: 'none',
+                            stroke: '#90a4ae',
+                            'stroke-width': 1.1,
+                            'stroke-linecap': 'round',
+                        }),
+                    );
+                });
+                break;
+            case 'water_heater':
+                g.appendChild(
+                    svg('rect', {
+                        x: x - 7,
+                        y: y - 12,
+                        width: 14,
+                        height: 24,
+                        rx: 7,
+                        fill: box.fill,
+                        stroke: box.stroke,
+                        'stroke-width': 1.6,
+                    }),
+                );
+                g.appendChild(
+                    svg('circle', {
+                        cx: x,
+                        cy: y - 6,
+                        r: 2.2,
+                        fill: plate.fill,
+                        stroke: plate.stroke,
+                        'stroke-width': 1,
+                    }),
+                );
+                g.appendChild(
+                    svg('path', {
+                        d: 'M ' + (x - 3) + ' ' + (y + 3) + ' q 2 2 4 0 q 2 2 4 0',
+                        fill: 'none',
+                        stroke: '#4fc3f7',
+                        'stroke-width': 1.3,
+                        'stroke-linecap': 'round',
+                    }),
+                );
+                break;
+            case 'washer':
+                g.appendChild(
+                    svg('rect', {
+                        x: x - 9,
+                        y: y - 10,
+                        width: 18,
+                        height: 21,
+                        rx: 3,
+                        fill: box.fill,
+                        stroke: box.stroke,
+                        'stroke-width': 1.6,
+                    }),
+                );
+                g.appendChild(
+                    svg('line', {
+                        x1: x - 6,
+                        y1: y - 7,
+                        x2: x + 6,
+                        y2: y - 7,
+                        stroke: plate.stroke,
+                        'stroke-width': 1.1,
+                    }),
+                );
+                g.appendChild(
+                    svg('circle', {
+                        cx: x,
+                        cy: y + 3,
+                        r: 6.2,
+                        fill: 'none',
+                        stroke: box.stroke,
+                        'stroke-width': 1.5,
+                    }),
+                );
+                g.appendChild(
+                    svg('circle', {
+                        cx: x,
+                        cy: y + 3,
+                        r: 3,
+                        fill: plate.fill,
+                        stroke: plate.stroke,
+                        'stroke-width': 1,
+                    }),
+                );
+                break;
+            case 'fan':
+                g.appendChild(
+                    svg('circle', {
+                        cx: x,
+                        cy: y,
+                        r: 8,
+                        fill: box.fill,
+                        stroke: box.stroke,
+                        'stroke-width': 1.5,
+                    }),
+                );
+                g.appendChild(svg('circle', { cx: x, cy: y, r: 2, fill: plate.fill, stroke: plate.stroke, 'stroke-width': 1 }));
+                [
+                    [x, y - 7],
+                    [x - 6, y + 3],
+                    [x + 6, y + 3],
+                ].forEach(function (p) {
+                    g.appendChild(
+                        svg('line', {
+                            x1: x,
+                            y1: y,
+                            x2: p[0],
+                            y2: p[1],
+                            stroke: box.stroke,
+                            'stroke-width': 1.2,
+                        }),
+                    );
+                });
+                g.appendChild(
+                    svg('line', { x1: x, y1: y + 8, x2: x, y2: y + 12, stroke: box.stroke, 'stroke-width': 1.4 }),
+                );
+                g.appendChild(
+                    svg('line', { x1: x - 4, y1: y + 12, x2: x + 4, y2: y + 12, stroke: box.stroke, 'stroke-width': 1.4 }),
+                );
+                break;
+            case 'purifier':
+                g.appendChild(
+                    svg('rect', {
+                        x: x - 7,
+                        y: y - 12,
+                        width: 14,
+                        height: 24,
+                        rx: 3,
+                        fill: box.fill,
+                        stroke: box.stroke,
+                        'stroke-width': 1.6,
+                    }),
+                );
+                [-8, -6, -4].forEach(function (dy) {
+                    g.appendChild(
+                        svg('line', {
+                            x1: x - 4,
+                            y1: y + dy,
+                            x2: x + 4,
+                            y2: y + dy,
+                            stroke: plate.stroke,
+                            'stroke-width': 1.1,
+                        }),
+                    );
+                });
+                g.appendChild(
+                    svg('circle', {
+                        cx: x,
+                        cy: y + 5,
+                        r: 3,
+                        fill: plate.fill,
+                        stroke: plate.stroke,
+                        'stroke-width': 1,
+                    }),
+                );
+                break;
+            case 'vacuum':
+                g.appendChild(
+                    svg('circle', {
+                        cx: x,
+                        cy: y,
+                        r: 8,
+                        fill: box.fill,
+                        stroke: box.stroke,
+                        'stroke-width': 1.6,
+                    }),
+                );
+                g.appendChild(
+                    svg('circle', {
+                        cx: x,
+                        cy: y,
+                        r: 3,
+                        fill: plate.fill,
+                        stroke: plate.stroke,
+                        'stroke-width': 1,
+                    }),
+                );
+                g.appendChild(
+                    svg('line', {
+                        x1: x + 6,
+                        y1: y - 4,
+                        x2: x + 9,
+                        y2: y - 7,
+                        stroke: box.stroke,
+                        'stroke-width': 1.2,
+                    }),
+                );
+                break;
+            case 'doorbell':
+                g.appendChild(
+                    svg('rect', {
+                        x: x - 6,
+                        y: y - 12,
+                        width: 12,
+                        height: 24,
+                        rx: 6,
+                        fill: box.fill,
+                        stroke: box.stroke,
+                        'stroke-width': 1.6,
+                    }),
+                );
+                g.appendChild(
+                    svg('circle', {
+                        cx: x,
+                        cy: y + 6,
+                        r: 2,
+                        fill: plate.fill,
+                        stroke: plate.stroke,
+                        'stroke-width': 1,
+                    }),
+                );
+                g.appendChild(
+                    svg('circle', {
+                        cx: x,
+                        cy: y - 6,
+                        r: 1.2,
+                        fill: '#546e7a',
+                        stroke: 'none',
+                    }),
+                );
+                break;
             default:
                 g.appendChild(
                     svg('circle', {
@@ -1251,10 +1621,364 @@ return view.extend({
         });
         g.appendChild(tg);
     },
+    // ---- Floor plan ("Map") mode ----
+    loadFloorplan: function () {
+        var self = this;
+        if (this.floorplanLoaded) return Promise.resolve(this.floorplan);
+        if (this.floorplanLoading) return this.floorplanLoading;
+        this.floorplanLoading = Promise.resolve()
+            .then(function () {
+                return fs.read(FLOORPLAN_FILE);
+            })
+            .then(function (txt) {
+                return JSON.parse(txt);
+            })
+            .catch(function () {
+                try {
+                    var raw = window.localStorage.getItem(FLOORPLAN_KEY);
+                    return raw ? JSON.parse(raw) : null;
+                } catch (e) {
+                    return null;
+                }
+            })
+            .then(function (fp) {
+                self.floorplan = fp && typeof fp === 'object' ? fp : null;
+                self.floorplanLoaded = true;
+                self.floorplanLoading = null;
+                return self.floorplan;
+            });
+        return this.floorplanLoading;
+    },
+    saveFloorplan: function () {
+        var data = JSON.stringify(this.floorplan || {});
+        try {
+            window.localStorage.setItem(FLOORPLAN_KEY, data);
+        } catch (e) {}
+        return Promise.resolve()
+            .then(function () {
+                return fs.write(FLOORPLAN_FILE, data, 384);
+            })
+            .catch(function () {
+                return null;
+            });
+    },
+    floorplanAps: function () {
+        var nodes = (this.topo && this.topo.nodes) || [];
+        return nodes.filter(function (n) {
+            return n.type === 'ap';
+        });
+    },
+    floorplanRoot: function (aps) {
+        var root = null;
+        aps.forEach(function (a) {
+            if (!root && a.role === 'cap') root = a;
+        });
+        return root || aps[0] || null;
+    },
+    mapPosition: function (a, aps) {
+        var saved = this.floorplan && this.floorplan.nodes && this.floorplan.nodes[a.id];
+        if (saved && typeof saved.x === 'number' && typeof saved.y === 'number')
+            return { x: saved.x, y: saved.y };
+        var root = this.floorplanRoot(aps);
+        if (a === root) return { x: 50, y: 48 };
+        var subs = aps.filter(function (x) {
+            return x !== root;
+        });
+        var i = Math.max(0, subs.indexOf(a));
+        return { x: 18 + (i % 3) * 32, y: 74 + Math.floor(i / 3) * 14 };
+    },
+    saveMapPosition: function (a, p) {
+        if (!this.floorplan) this.floorplan = { v: 1, nodes: {} };
+        if (!this.floorplan.nodes) this.floorplan.nodes = {};
+        this.floorplan.nodes[a.id] = {
+            x: Math.round(p.x * 10) / 10,
+            y: Math.round(p.y * 10) / 10,
+        };
+        this.floorplan.updated = Math.floor(Date.now() / 1000);
+        var self = this;
+        if (this._mapSaveTimer) window.clearTimeout(this._mapSaveTimer);
+        this._mapSaveTimer = window.setTimeout(function () {
+            self._mapSaveTimer = null;
+            self.saveFloorplan();
+        }, 450);
+    },
+    floorplanImportControls: function (label, large) {
+        var self = this;
+        var input = E('input', {
+            type: 'file',
+            accept: 'image/*',
+            style: 'display:none',
+            change: function (ev) {
+                var file = ev.target.files && ev.target.files[0];
+                ev.target.value = '';
+                self.importFloorplan(file);
+            },
+        });
+        var btn = E(
+            'button',
+            {
+                class: 'btn cbi-button-positive' + (large ? ' wr-map-import-lg' : ''),
+                click: function () {
+                    input.click();
+                },
+            },
+            label,
+        );
+        return E('span', { class: 'wr-map-import' }, [btn, input]);
+    },
+    importFloorplan: function (file) {
+        var self = this;
+        if (!file) return;
+        if (!/^image\//.test(file.type || '')) {
+            wr.notify('danger', _('Please choose an image file'));
+            return;
+        }
+        if (file.size > 15 * 1024 * 1024) {
+            wr.notify('danger', _('The image is too large (max 15 MB)'));
+            return;
+        }
+        var reader = new FileReader();
+        reader.onerror = function () {
+            wr.notify('danger', _('Failed to import the image'));
+        };
+        reader.onload = function () {
+            var img = new Image();
+            img.onerror = function () {
+                wr.notify('danger', _('Failed to import the image'));
+            };
+            img.onload = function () {
+                try {
+                    var scale = Math.min(1, FLOORPLAN_MAX_SIDE / Math.max(img.width, img.height));
+                    var w = Math.max(1, Math.round(img.width * scale));
+                    var h = Math.max(1, Math.round(img.height * scale));
+                    var cv = document.createElement('canvas');
+                    cv.width = w;
+                    cv.height = h;
+                    var ctx = cv.getContext('2d');
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(0, 0, w, h);
+                    ctx.drawImage(img, 0, 0, w, h);
+                    self.floorplan = {
+                        v: 1,
+                        image: cv.toDataURL('image/jpeg', 0.82),
+                        w: w,
+                        h: h,
+                        nodes: (self.floorplan && self.floorplan.nodes) || {},
+                        updated: Math.floor(Date.now() / 1000),
+                    };
+                    self.floorplanLoaded = true;
+                    self.saveFloorplan().then(function () {
+                        wr.notify('success', _('Floor plan imported'));
+                        self.redraw();
+                    });
+                } catch (e) {
+                    wr.notify('danger', _('Failed to import the image'));
+                }
+            };
+            img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+    },
+    removeFloorplan: function () {
+        var self = this;
+        if (!window.confirm(_('Remove the floor plan?'))) return;
+        this.floorplan = null;
+        this.floorplanLoaded = true;
+        try {
+            window.localStorage.removeItem(FLOORPLAN_KEY);
+        } catch (e) {}
+        Promise.resolve()
+            .then(function () {
+                return fs.remove(FLOORPLAN_FILE);
+            })
+            .catch(function () {
+                return self.saveFloorplan();
+            })
+            .then(function () {
+                self.redraw();
+            });
+    },
+    floorplanEmpty: function () {
+        var icon = svg('svg', { viewBox: '0 0 64 64', width: 56, height: 56 });
+        [
+            ['rect', { x: 8, y: 8, width: 48, height: 48, rx: 4 }],
+            ['line', { x1: 30, y1: 8, x2: 30, y2: 34 }],
+            ['line', { x1: 8, y1: 34, x2: 56, y2: 34 }],
+            ['line', { x1: 30, y1: 34, x2: 30, y2: 42 }],
+        ].forEach(function (d) {
+            icon.appendChild(svg(d[0], d[1]));
+        });
+        return E('div', { class: 'wr-map-empty' }, [
+            E('div', { class: 'wr-map-empty-icon' }, icon),
+            E('h3', {}, _('No floor plan imported yet')),
+            E(
+                'p',
+                {},
+                _(
+                    'Import a floor plan image, then drag the main and member APs to their rooms.',
+                ),
+            ),
+            this.floorplanImportControls(_('Import floor plan'), true),
+        ]);
+    },
+    floorplanNode: function (a, aps, root) {
+        var self = this;
+        var p = this.mapPosition(a, aps);
+        var online = a.online !== false;
+        var node = E(
+            'div',
+            {
+                class: 'wr-map-node' + (a === root ? ' wr-map-node-cap' : ''),
+                tabindex: '0',
+                title: _('Drag to reposition'),
+                style: 'left:' + p.x + '%;top:' + p.y + '%;',
+            },
+            [
+                E('div', { class: 'wr-map-node-head' }, [
+                    E('span', { class: 'wr-map-dot' + (online ? ' wr-on' : '') }),
+                    E('b', {}, a.name || a.id || _('AP')),
+                    a.self ? E('span', { class: 'wr-map-self' }, _('(this device)')) : null,
+                ]),
+                E('div', { class: 'wr-map-node-meta' }, [
+                    wr.roleBadge(a.role),
+                    a.ip ? E('span', {}, a.ip) : null,
+                ]),
+                E('div', { class: 'wr-map-node-foot' }, [
+                    E('span', {}, (a.clients || []).length + ' ' + _('Clients')),
+                    a.uplink
+                        ? E('span', {}, a.uplink.type === 'wired' ? _('Wired') : _('Wireless'))
+                        : null,
+                ]),
+            ],
+        );
+        node.addEventListener('pointerdown', function (ev) {
+            self.startMapDrag(ev, node, a);
+        });
+        return node;
+    },
+    startMapDrag: function (ev, node, a) {
+        if (ev.button != null && ev.button !== 0) return;
+        ev.preventDefault();
+        var self = this;
+        var canvas = node.parentNode;
+        var sx = ev.clientX;
+        var sy = ev.clientY;
+        var moved = false;
+        var pos = null;
+        this._mapDrag = true;
+        node.classList.add('wr-dragging');
+        function clamp(v) {
+            return Math.max(5, Math.min(95, v));
+        }
+        function onMove(e) {
+            if (!moved && Math.abs(e.clientX - sx) + Math.abs(e.clientY - sy) < 4) return;
+            moved = true;
+            var rect = canvas.getBoundingClientRect();
+            var x = clamp(((e.clientX - rect.left) / rect.width) * 100);
+            var y = clamp(((e.clientY - rect.top) / rect.height) * 100);
+            pos = { x: x, y: y };
+            node.style.left = x + '%';
+            node.style.top = y + '%';
+        }
+        function finish() {
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', finish);
+            window.removeEventListener('pointercancel', finish);
+            node.classList.remove('wr-dragging');
+            self._mapDrag = false;
+            if (moved && pos) {
+                self.saveMapPosition(a, pos);
+                self.redraw();
+            } else {
+                self.openDetail(a);
+            }
+        }
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', finish);
+        window.addEventListener('pointercancel', finish);
+    },
+    renderFloorplan: function (box) {
+        var self = this;
+        if (!this.floorplanLoaded && !this.floorplanLoading) {
+            this.loadFloorplan().then(function () {
+                self.redraw();
+            });
+        }
+        if (this.floorplanLoading || !this.floorplanLoaded) {
+            dom.content(box, E('div', { class: 'wr-empty' }, _('Loading floor plan...')));
+            this.updateChrome();
+            return;
+        }
+        if (!this.floorplan || !this.floorplan.image) {
+            dom.content(box, this.floorplanEmpty());
+            this.updateChrome();
+            return;
+        }
+        var aps = this.floorplanAps();
+        var root = this.floorplanRoot(aps);
+        var links = E('svg', {
+            class: 'wr-map-links',
+            viewBox: '0 0 100 100',
+            preserveAspectRatio: 'none',
+        });
+        if (root) {
+            var rp = this.mapPosition(root, aps);
+            aps.forEach(function (a) {
+                if (a === root) return;
+                var p = self.mapPosition(a, aps);
+                var wifi = a.uplink && a.uplink.type === 'wireless';
+                links.appendChild(
+                    svg('line', {
+                        x1: rp.x,
+                        y1: rp.y,
+                        x2: p.x,
+                        y2: p.y,
+                        class: 'wr-map-link' + (wifi ? ' wr-wifi' : ''),
+                    }),
+                );
+            });
+        }
+        var canvas = E('div', { class: 'wr-map-canvas' }, [
+            E('img', {
+                class: 'wr-map-img',
+                src: this.floorplan.image,
+                alt: _('Floor plan'),
+                draggable: 'false',
+            }),
+            links,
+        ]);
+        aps.forEach(function (a) {
+            canvas.appendChild(self.floorplanNode(a, aps, root));
+        });
+        var toolbar = E('div', { class: 'wr-map-toolbar' }, [
+            E(
+                'div',
+                { class: 'wr-map-hint' },
+                _(
+                    'Drag the main and member APs onto their rooms. Positions are saved automatically.',
+                ),
+            ),
+            E('div', { class: 'wr-map-actions' }, [
+                this.floorplanImportControls(_('Replace floor plan')),
+                E(
+                    'button',
+                    {
+                        class: 'btn cbi-button-negative',
+                        click: function () {
+                            self.removeFloorplan();
+                        },
+                    },
+                    _('Remove floor plan'),
+                ),
+            ]),
+        ]);
+        dom.content(box, [toolbar, canvas]);
+        this.updateChrome();
+    },
     // ---- Full redraw of the topology SVG + status strip + log ----
     redraw: function () {
         var box = document.getElementById('wr-topo');
-        if (!box || this.modalOpen) return;
+        if (!box || this.modalOpen || this._mapDrag) return;
         if (!this.topo) {
             dom.content(
                 box,
@@ -1266,13 +1990,18 @@ return view.extend({
             );
             return;
         }
-        var lay = this.layout();
-        var pos = lay.pos;
         var self = this;
-        var th = THEMES[this.themeId] || THEMES.map;
         THEME_IDS.forEach(function (id) {
             box.classList.toggle('wr-theme-' + id, THEMES[self.themeId] && id === self.themeId);
         });
+        box.classList.toggle('wr-map-mode', this.themeId === 'map');
+        if (this.themeId === 'map') {
+            this.renderFloorplan(box);
+            return;
+        }
+        var lay = this.layout();
+        var pos = lay.pos;
+        var th = resolveTheme(this.themeId);
         var root = svg('svg', {
             viewBox: '0 0 ' + lay.W + ' ' + lay.H,
             preserveAspectRatio: 'xMidYMin meet',
@@ -1530,6 +2259,12 @@ return view.extend({
                 if (a.ip) label(g, p.x, p.y + 26, a.ip, 'wr-sub', w - 26);
                 self.pencilButton(g, p.x + w / 2 - 13, p.y - h / 2 + 13, a);
                 if (kids > 0) self.toggleButton(g, p.x + w / 2 - 13, p.y + h / 2 - 13, a.id, kids);
+            } else if (th.minimal) {
+                self.minimalApIcon(g, p, a, accent);
+                label(g, p.x, p.y + 34, a.name || a.mac || a.id, 'wr-label', 168);
+                if (a.ip) label(g, p.x, p.y + 48, a.ip, 'wr-sub', 168);
+                self.pencilButton(g, p.x + 24, p.y - 24, a);
+                if (kids > 0) self.toggleButton(g, p.x, p.y + 64, a.id, kids);
             } else {
                 self.apIcon(g, p, a, accent);
                 label(g, p.x, p.y + 44, a.name || a.mac || a.id, 'wr-label', 168);
@@ -1657,6 +2392,9 @@ return view.extend({
             });
         }
         dom.content(box, root);
+        this.updateChrome();
+    },
+    updateChrome: function () {
         var sb = document.getElementById('wr-status');
         if (sb && this.status) dom.content(sb, wr.statusBar(this.status));
         this.renderLog();
@@ -1686,7 +2424,7 @@ return view.extend({
             this._logTypeSig = types.join('|');
             dom.content(
                 sel,
-                [E('option', { value: '' }, '全部类型')].concat(
+                [E('option', { value: '' }, _('All types'))].concat(
                     types.map(function (t) {
                         return E('option', { value: t }, t);
                     }),
@@ -1735,7 +2473,7 @@ return view.extend({
                     E(
                         'td',
                         { colspan: 5 },
-                        (this.logs || []).length ? '没有匹配过滤条件的事件' : _('No events yet'),
+                        (this.logs || []).length ? _('No events match the filter') : _('No events yet'),
                     ),
                 ),
             ];
@@ -1745,7 +2483,7 @@ return view.extend({
                 E(
                     'div',
                     { class: 'wr-log-count' },
-                    '匹配 ' + list.length + ' / 共 ' + (this.logs || []).length + ' 条',
+                    _('Matched %d of %d').format(list.length, (this.logs || []).length),
                 ),
                 E(
                     'table',
@@ -1779,6 +2517,13 @@ return view.extend({
                 input,
                 E('div', { class: 'wr-hint' }, _('Leave empty to use the detected name.')),
             ]),
+            n.type === 'ap'
+                ? E(
+                      'div',
+                      { class: 'wr-hint' },
+                      _('Saving will also set the hostname of this device.'),
+                  )
+                : '',
             E('div', { class: 'wr-hint' }, n.mac || ''),
         ]);
         var cancel = E(
@@ -1808,7 +2553,7 @@ return view.extend({
                             } else {
                                 wr.notify(
                                     'danger',
-                                    _('Failed') + ': ' + ((res && res.error) || 'unknown'),
+                                    _('Failed') + ': ' + ((res && res.error) || _('unknown')),
                                 );
                             }
                         })
@@ -1833,493 +2578,121 @@ return view.extend({
                 self.modalOpen = false;
             });
     },
-    openDonate: function () {
+    iconPreview: function (kind) {
+        var s = svg('svg', { width: 32, height: 30, viewBox: '0 0 34 30' });
+        var g = svg('g', {});
+        s.appendChild(g);
+        this.glyph(g, 17, 15, kind);
+        return s;
+    },
+    renderIconPicker: function (current, onChange) {
         var self = this;
-        this.modalOpen = true;
-        ui.showModal('用得爽，打个赏', [
-            E('div', { class: 'wr-donate-body' }, [
-                E('img', { src: L.resource('wifiroam/donate-qr.png'), alt: 'donate qr' }),
-                E('p', {}, '感谢您的认可，打赏用户有任何需求可发送至邮箱 475662846@qq.com'),
-            ]),
-            E('div', { class: 'right' }, [
-                E(
-                    'button',
-                    {
-                        class: 'btn',
-                        click: function () {
-                            self.modalOpen = false;
-                            ui.hideModal();
-                        },
+        var nodes = {};
+        var grid = E('div', { class: 'wr-icon-grid' });
+        Object.keys(ICON_KINDS).forEach(function (kind) {
+            var btn = E(
+                'button',
+                {
+                    type: 'button',
+                    class: 'wr-icon-opt' + (kind === current ? ' active' : ''),
+                    title: ICON_LABELS[kind] || kind,
+                    click: function () {
+                        select(kind, true);
                     },
-                    '关闭',
-                ),
-            ]),
-        ]);
-        var dlg = document.querySelector('.modal');
-        if (dlg)
-            dlg.addEventListener('hide', function () {
-                self.modalOpen = false;
-            });
-    },
-    dayStr: function (offset) {
-        var base =
-            this.appctl && this.appctl.day ? new Date(this.appctl.day + 'T00:00:00') : new Date();
-        var d = new Date(base.getTime() - offset * 86400000);
-        var p = function (x) {
-            return (x < 10 ? '0' : '') + x;
-        };
-        return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
-    },
-    statsBox: function (n) {
-        var self = this;
-        var mac = clientKey(n);
-        var box = E('div', { class: 'wr-stats' });
-        function onlineDays() {
-            var ac = self.appctl;
-            return (ac && ac.online && ac.online[mac]) || {};
-        }
-        function periodSec() {
-            var ds = onlineDays(),
-                p = self._statsPeriod || 'today';
-            if (p === 'yesterday') return ds[self.dayStr(1)] || 0;
-            if (p === 'week') {
-                var s = 0;
-                for (var i = 0; i < 7; i++) s += ds[self.dayStr(i)] || 0;
-                return s;
-            }
-            return ds[self.dayStr(0)] || 0;
-        }
-        function periodBytes() {
-            var ac = self.appctl;
-            var ds = (ac && ac.ndata && ac.ndata[mac]) || {};
-            var p = self._statsPeriod || 'today';
-            if (p === 'yesterday') return ds[self.dayStr(1)] || 0;
-            if (p === 'week') {
-                var s = 0;
-                for (var i = 0; i < 7; i++) s += ds[self.dayStr(i)] || 0;
-                return s;
-            }
-            return ds[self.dayStr(0)] || 0;
-        }
-        function render() {
-            var p = self._statsPeriod || 'today';
-            var tabs = E(
-                'div',
-                { class: 'wr-tabs' },
-                [
-                    ['yesterday', _('Yesterday')],
-                    ['today', _('Today')],
-                    ['week', _('Last 7 days')],
-                ].map(function (t) {
-                    return E(
-                        'button',
-                        {
-                            class: 'wr-tab' + (p === t[0] ? ' active' : ''),
-                            click: function () {
-                                self._statsPeriod = t[0];
-                                render();
-                                if (self._appRedraw) self._appRedraw();
-                            },
-                        },
-                        t[1],
-                    );
-                }),
+                },
+                self.iconPreview(kind),
             );
-            var ds = onlineDays();
-            var chart = svg('svg', { viewBox: '0 0 320 96', class: 'wr-chart' });
-            [6, 12, 18, 24].forEach(function (h) {
-                var y = 76 - (h * 70) / 24;
-                chart.appendChild(
-                    svg('line', {
-                        x1: 34,
-                        y1: y,
-                        x2: 320,
-                        y2: y,
-                        stroke: '#eceff1',
-                        'stroke-width': 1,
-                    }),
-                );
-                chart.appendChild(
-                    svg('text', { x: 32, y: y + 3, 'text-anchor': 'end' }, _('%dh').format(h)),
-                );
+            nodes[kind] = btn;
+            grid.appendChild(btn);
+        });
+        function select(kind, notify) {
+            current = kind;
+            Object.keys(nodes).forEach(function (k) {
+                nodes[k].classList.toggle('active', k === kind);
             });
-            var slot = (320 - 34) / 7;
-            for (var i = 6; i >= 0; i--) {
-                var key = self.dayStr(i);
-                var sec = ds[key] || 0;
-                var h = Math.max(sec > 0 ? 1.5 : 0, (sec * 70) / 86400);
-                var cx = 34 + (6 - i) * slot + slot / 2;
-                var bar = svg('rect', {
-                    x: cx - 11,
-                    y: 76 - h,
-                    width: 22,
-                    height: h,
-                    rx: 2,
-                    fill: i === 0 ? '#1e88e5' : '#64b5f6',
-                });
-                bar.appendChild(svg('title', {}, key + ' ' + (sec > 0 ? wr.fmtDur(sec) : '0')));
-                chart.appendChild(bar);
-                chart.appendChild(
-                    svg(
-                        'text',
-                        { x: cx, y: 90, 'text-anchor': 'middle' },
-                        key.slice(5).replace('-', '.'),
-                    ),
-                );
-            }
-            dom.content(box, [
-                E('div', { class: 'wr-stats-head' }, [E('b', {}, _('Usage stats')), tabs]),
-                E('div', { class: 'wr-dev-online wr-stats-online' }, [
-                    E('div', {}, [
-                        E('div', { class: 'wr-cap' }, _('Online time')),
-                        E('div', { class: 'wr-big' }, wr.fmtDur(periodSec())),
-                    ]),
-                    E('div', {}, [
-                        E('div', { class: 'wr-cap' }, _('Traffic')),
-                        E('div', { class: 'wr-big' }, wr.fmtBytes(periodBytes())),
-                    ]),
-                ]),
-                chart,
-            ]);
+            if (notify && onChange) onChange(kind);
         }
-        self._statsRedraw = render;
-        render();
-        return box;
-    },
-    refreshAppctl: function (force) {
-        var seq = ++this.appctlReq;
-        return safeCall('appctl_status').then(
-            L.bind(function (res) {
-                if (res && seq === this.appctlReq && (force || !this.appctlSaving))
-                    this.appctl = res;
-                return res;
-            }, this),
-        );
-    },
-    appctlBox: function (n) {
-        var self = this;
-        var box = E('div', { class: 'wr-appctl' });
-        function render(force) {
-            if (!force && document.activeElement && box.contains(document.activeElement)) return;
-            var ac = self.appctl;
-            var mac = clientKey(n);
-            var dev = (ac && ac.devices && ac.devices[mac]) || null;
-            var blocks = (dev && dev.block) || [];
-            var stats = (ac && ac.stats && ac.stats[mac]) || {};
-            var now = Math.floor(Date.now() / 1000);
-            var period = self._statsPeriod || 'today';
-            function pDur(st) {
-                var ds = st.days || {};
-                if (period === 'yesterday') return ds[self.dayStr(1)] || 0;
-                if (period === 'week') {
-                    var s = 0;
-                    Object.keys(ds).forEach(function (k) {
-                        s += ds[k] || 0;
-                    });
-                    return s;
-                }
-                return st.today || ds[self.dayStr(0)] || 0;
-            }
-            function pBytes(st) {
-                var ds = st.bdays || {};
-                if (period === 'yesterday') return ds[self.dayStr(1)] || 0;
-                if (period === 'week') {
-                    var s = 0;
-                    Object.keys(ds).forEach(function (k) {
-                        s += ds[k] || 0;
-                    });
-                    return s;
-                }
-                return st.btoday || ds[self.dayStr(0)] || 0;
-            }
-            var enableCb = null;
-            if (ac && ac.ok) {
-                enableCb = E('input', {
-                    type: 'checkbox',
-                    class: 'wr-switch-input',
-                    change: function (ev) {
-                        var on = ev.target.checked;
-                        ev.target.disabled = true;
-                        self.appctlSaving++;
-                        self.appctlReq++;
-                        function finish() {
-                            return self.refreshAppctl(true).then(function () {
-                                self.appctlSaving--;
-                                render(true);
-                            });
-                        }
-                        wr.call('set_appctl', { enabled: on, enhanced: ac.enhanced === true })
-                            .then(function (res) {
-                                if (res && res.ok)
-                                    wr.notify('success', on ? _('Enabled') : _('Disabled'));
-                                else
-                                    wr.notify(
-                                        'danger',
-                                        _('Failed') + ': ' + ((res && res.error) || 'unknown'),
-                                    );
-                                return finish();
-                            })
-                            .catch(function () {
-                                wr.notify('danger', _('Failed') + ': ' + _('request rejected'));
-                                return finish();
-                            });
-                    },
-                });
-                enableCb.checked = !!ac.enabled;
-            }
-            var head = E('div', { class: 'wr-appctl-head' }, [
-                E('b', {}, _('App Usage & Access Control')),
-                enableCb
-                    ? E('label', { class: 'wr-appctl-switch' }, [enableCb, ' ' + _('Enable')])
-                    : null,
-            ]);
-            if (!ac || !ac.ok) {
-                dom.content(box, [
-                    head,
-                    E(
-                        'div',
-                        { class: 'wr-muted', style: 'margin-top:0.5em' },
-                        ac && ac.error === 'not_cap'
-                            ? _('Configure app control on the main AP')
-                            : _('Cannot reach wifiroamd'),
-                    ),
-                ]);
-                return;
-            }
-            var list = E('div', { class: 'wr-app-rows' });
-            var shown = (ac.apps || []).filter(function (a) {
-                return pDur(stats[a.id] || {}) > 0;
-            });
-            var blockedOnly = (ac.apps || []).filter(function (a) {
-                return blocks.indexOf(a.id) >= 0 && pDur(stats[a.id] || {}) <= 0;
-            });
-            shown.sort(function (a, b) {
-                var diff = pDur(stats[b.id] || {}) - pDur(stats[a.id] || {});
-                return diff || a.name.localeCompare(b.name);
-            });
-            function policySelect(a, blocked) {
-                if (!ac.enabled) return E('span', { class: 'wr-muted' }, '-');
-                var ctl = E(
-                    'select',
-                    {
-                        class: 'cbi-input-select wr-app-sel',
-                        change: function (ev) {
-                            var action = ev.target.value;
-                            ev.target.disabled = true;
-                            self.appctlSaving++;
-                            self.appctlReq++;
-                            function finish() {
-                                return self.refreshAppctl(true).then(function () {
-                                    self.appctlSaving--;
-                                    render(true);
-                                });
-                            }
-                            wr.call('set_app_policy', { mac: mac, app: a.id, action: action })
-                                .then(function (res) {
-                                    if (res && res.ok) wr.notify('success', _('Saved'));
-                                    else
-                                        wr.notify(
-                                            'danger',
-                                            _('Failed') + ': ' + ((res && res.error) || 'unknown'),
-                                        );
-                                    return finish();
-                                })
-                                .catch(function () {
-                                    wr.notify('danger', _('Failed') + ': ' + _('request rejected'));
-                                    return finish();
-                                });
-                        },
-                    },
-                    [
-                        E('option', { value: 'allow' }, _('Allowed')),
-                        E('option', { value: 'block' }, _('Blocked')),
-                    ],
-                );
-                ctl.value = blocked ? 'block' : 'allow';
-                return ctl;
-            }
-            if (!shown.length)
-                list.appendChild(
-                    E(
-                        'div',
-                        { class: 'wr-muted', style: 'padding:0.5em 0' },
-                        _('No app usage yet'),
-                    ),
-                );
-            var identified = 0;
-            var nd = (ac.ndata && ac.ndata[mac]) || {};
-            var tot = 0;
-            if (period === 'yesterday') tot = nd[self.dayStr(1)] || 0;
-            else if (period === 'week') {
-                Object.keys(nd).forEach(function (k) {
-                    tot += nd[k] || 0;
-                });
-            } else tot = nd[self.dayStr(0)] || 0;
-            var rawSum = 0;
-            (ac.apps || []).forEach(function (a) {
-                rawSum += pBytes(stats[a.id] || {});
-            });
-            var scale = rawSum > tot && rawSum > 0 ? tot / rawSum : 1;
-            shown.forEach(function (a) {
-                var st = stats[a.id] || {};
-                var bytes = Math.round(pBytes(st) * scale);
-                identified += bytes;
-                var blocked = blocks.indexOf(a.id) >= 0;
-                var live = st.last && now - st.last < 90;
-                var ctl = policySelect(a, blocked);
-                list.appendChild(
-                    E('div', { class: 'wr-app-row' }, [
-                        appCell(a.id, a.name, live),
-                        E('div', { class: 'wr-app-dur' }, [
-                            E('span', {}, wr.fmtDur(pDur(st))),
-                            E('span', { class: 'wr-total' }, wr.fmtBytes(bytes)),
-                        ]),
-                        ctl,
-                    ]),
-                );
-            });
-            var other = tot - identified;
-            if (other >= 1024) {
-                list.appendChild(
-                    E('div', { class: 'wr-app-row wr-app-other' }, [
-                        E('div', { class: 'wr-app-cell' }, [
-                            E('span', { class: 'wr-app-name' }, _('Other apps')),
-                        ]),
-                        E('div', { class: 'wr-app-dur' }, [
-                            E('span', { class: 'wr-muted' }, '-'),
-                            E('span', { class: 'wr-total' }, wr.fmtBytes(other)),
-                        ]),
-                        E('span', { class: 'wr-muted' }, '-'),
-                    ]),
-                );
-            }
-            var children = [head];
-            if (!ac.enabled)
-                children.push(
-                    E(
-                        'div',
-                        { class: 'wr-muted', style: 'margin:0.4em 0' },
-                        _('Turn on app control to collect usage and enforce rules'),
-                    ),
-                );
-            children.push(list);
-            if (blockedOnly.length) {
-                var blockedList = E('div', { class: 'wr-app-rows wr-app-blocked-only' }, [
-                    E(
-                        'div',
-                        { class: 'wr-appctl-tip' },
-                        _('Blocked apps without usage in this period'),
-                    ),
-                ]);
-                blockedOnly.forEach(function (a) {
-                    blockedList.appendChild(
-                        E('div', { class: 'wr-app-row' }, [
-                            appCell(a.id, a.name, false),
-                            E('span', { class: 'wr-muted' }, _('No usage')),
-                            policySelect(a, true),
-                        ]),
-                    );
-                });
-                children.push(blockedList);
-            }
-            children.push(
-                E(
-                    'div',
-                    { class: 'wr-appctl-tip' },
-                    _('Identified by DNS lookups; encrypted DNS may bypass detection.'),
-                ),
-            );
-            dom.content(box, children);
-        }
-        self._appRedraw = render;
-        render();
-        return box;
-    },
-    scheduleBox: function (n) {
-        var mn = clientKey(n);
-        var requestSeq = 0;
-        var btn = E('button', { class: 'btn cbi-button-positive', disabled: true }, _('Save'));
-        var ctl;
-        function refresh() {
-            var seq = ++requestSeq;
-            return wr.safeCall('ban_list').then(function (res) {
-                if (seq !== requestSeq) return;
-                if (!res || !res.ok) {
-                    ctl.setBusy(true);
-                    btn.disabled = true;
-                    ctl.setStatus('', _('Configure on the main AP'));
-                    return;
-                }
-                ctl.setBusy(false);
-                ctl.setEnabled(res.enabled !== false);
-                var rule = null;
-                (res.items || []).forEach(function (b) {
-                    if (clientKey(b) === mn) rule = b;
-                });
-                if (rule) ctl.load(rule);
-                else {
-                    ctl.clear();
-                    ctl.setStatus('', _('No rule yet'));
-                }
-                btn.disabled = false;
-            });
-        }
-        ctl = wr.scheduleControls({
-            mac: mn,
-            loading: true,
-            enabled: false,
-            onEnable: function (on) {
-                requestSeq++;
-                ctl.setBusy(true);
-                btn.disabled = true;
-                wr.call('set_ban', { enabled: on })
-                    .then(function (res) {
-                        if (res && res.ok) wr.notify('success', on ? _('Enabled') : _('Disabled'));
-                        else
-                            wr.notify(
-                                'danger',
-                                _('Failed') + ': ' + ((res && res.error) || 'unknown'),
-                            );
-                        return refresh();
-                    })
-                    .catch(function () {
-                        wr.notify('danger', _('Failed') + ': ' + _('request rejected'));
-                        return refresh();
-                    });
+        return {
+            el: grid,
+            get: function () {
+                return current;
             },
+            set: function (kind) {
+                if (ICON_KINDS[kind]) select(kind, false);
+            },
+        };
+    },
+    recentActionsBlock: function (n) {
+        var macs = {};
+        function addMac(m) {
+            if (m) macs[String(m).toLowerCase()] = true;
+        }
+        addMac(n.mac);
+        (n.members || []).forEach(addMac);
+        var evs = (this.logs || []).filter(function (e) {
+            return macs[String(e.mac || '').toLowerCase()];
         });
-        btn.addEventListener('click', function () {
-            if (!ctl.read().weekdays.length) {
-                wr.notify('danger', _('Select at least one day'));
-                return;
-            }
-            requestSeq++;
-            wr.setBusy(btn, true, _('Saving...'));
-            ctl.setBusy(true);
-            ctl.save({ name: n.name || '' })
-                .then(function (res) {
-                    wr.setBusy(btn, false);
-                    if (res && res.ok) wr.notify('success', _('Saved'));
-                    else
-                        wr.notify('danger', _('Failed') + ': ' + ((res && res.error) || 'unknown'));
-                    return refresh();
-                })
-                .catch(function () {
-                    wr.setBusy(btn, false);
-                    wr.notify('danger', _('Failed') + ': ' + _('request rejected'));
-                    return refresh();
-                });
+        evs.sort(function (a, b) {
+            return (b.ts || 0) - (a.ts || 0);
         });
-        ctl.actions.appendChild(btn);
-        ctl.setStatus('', _('Loading...'));
-        refresh();
-        return ctl;
+        var roam = null,
+            ping = null;
+        evs.forEach(function (e) {
+            if (!roam && e.type === 'roam_move') roam = e;
+            if (!ping && e.type === 'roam_ping') ping = e;
+        });
+        var leaves = 0;
+        if (roam)
+            evs.forEach(function (e) {
+                if (
+                    e.type === 'client_leave' &&
+                    Math.abs((e.ts || 0) - (roam.ts || 0)) <= 60
+                )
+                    leaves++;
+            });
+        function clock(ts) {
+            if (!ts) return '-';
+            var d = new Date(ts * 1000);
+            var p = function (x) {
+                return (x < 10 ? '0' : '') + x;
+            };
+            return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+        }
+        function summary(label, value) {
+            return E('div', { class: 'wr-dev-action' }, [
+                E('b', {}, label),
+                E('span', {}, value),
+            ]);
+        }
+        var items = evs.slice(0, 5).map(function (e) {
+            return E('div', { class: 'wr-dev-action-item' }, [
+                E('span', { class: 'wr-dev-action-time' }, clock(e.ts)),
+                E('span', { class: 'wr-dev-action-type' }, EVENT_TEXT[e.type] || e.type || '-'),
+                E('span', { class: 'wr-dev-action-info', title: e.info || '' }, e.info || '-'),
+            ]);
+        });
+        return E('div', { class: 'wr-dev-actions' }, [
+            E('div', { class: 'wr-dev-section-title' }, _('Recent actions')),
+            E('div', { class: 'wr-dev-action-summary' }, [
+                summary(
+                    _('Last roam'),
+                    roam ? (roam.info || '-') + ' · ' + clock(roam.ts) : _('No roaming record'),
+                ),
+                summary(
+                    _('Disconnects during roam'),
+                    roam ? _('%d times').format(leaves) : '-',
+                ),
+                summary(_('Roam latency'), ping ? ping.info || '-' : '-'),
+            ]),
+            items.length
+                ? E('div', {}, items)
+                : E('div', { class: 'wr-hint' }, _('No recent actions')),
+        ]);
     },
     // ---- Client detail dialog ----
     openDetail: function (n) {
         var self = this;
         this.modalOpen = true;
-        this._statsPeriod = 'today';
         var rows = [];
         function row(k, v) {
             rows.push(E('tr', {}, [E('td', {}, k), E('td', {}, v == null || v === '' ? '-' : v)]));
@@ -2358,44 +2731,80 @@ return view.extend({
                 ),
             ];
         } else {
-            var now = Math.floor(Date.now() / 1000);
             var conn = n.conn || {};
             var wifi = conn.type === 'wifi';
             var vendor = wr.vendorOf(n.mac, (n.hostname || '') + ' ' + (n.name || ''));
-            var upSpan = null,
-                downSpan = null;
-            if (wifi) {
-                upSpan = E(
-                    'span',
-                    { class: 'wr-dev-up', title: _('Real-time send speed') },
-                    '↑ ' + _('Send') + ' ' + wr.fmtRate(conn.rx_speed),
-                );
-                downSpan = E(
-                    'span',
-                    { class: 'wr-dev-down', title: _('Real-time receive speed') },
-                    '↓ ' + _('Receive') + ' ' + wr.fmtRate(conn.tx_speed),
-                );
-                self._ratesRedraw = function () {
-                    var cur = null;
-                    ((self.topo && self.topo.nodes) || []).forEach(function (x) {
-                        if (clientKey(x) === clientKey(n)) cur = x;
-                    });
-                    if (!cur || !cur.conn) return;
-                    upSpan.textContent = '↑ ' + _('Send') + ' ' + wr.fmtRate(cur.conn.rx_speed);
-                    downSpan.textContent =
-                        '↓ ' + _('Receive') + ' ' + wr.fmtRate(cur.conn.tx_speed);
-                };
-            }
             var iconSvg = svg('svg', { width: 46, height: 34, viewBox: '0 0 46 34' });
             var ig = svg('g', {});
             iconSvg.appendChild(ig);
-            this.glyph(ig, 23, 15, deviceKind(n));
+            var picker = null;
+            function applyIcon(kind) {
+                ig.textContent = '';
+                self.glyph(ig, 23, 15, kind);
+            }
+            applyIcon(deviceKind(n));
             var nameInput = E('input', {
                 type: 'text',
                 class: 'cbi-input-text',
                 value: n.custom_name || '',
                 placeholder: _('Custom name'),
             });
+            nameInput.addEventListener('input', function () {
+                // 改名时按名称自动匹配图标（如“客厅空调” -> 空调图标）
+                var kind = wr.kindOf('', nameInput.value);
+                if (kind && ICON_KINDS[kind] && picker) {
+                    picker.set(kind);
+                    applyIcon(kind);
+                }
+            });
+            // 图标选择面板默认收起，点击设备图标才展开
+            var iconPanel = E('div', { class: 'wr-dev-icon-panel', style: 'display:none' });
+            var pickerWrap = this.renderIconPicker(deviceKind(n), function (kind) {
+                applyIcon(kind);
+                // 选好即收起面板，回到紧凑的设备信息布局
+                iconPanel.style.display = 'none';
+                wr.call('set_alias', {
+                    mac: clientKey(n),
+                    name: n.custom_name || '',
+                    icon: kind,
+                })
+                    .then(function (res) {
+                        if (res && res.ok) {
+                            n.icon = kind;
+                            wr.notify('success', _('Icon saved'));
+                        } else {
+                            wr.notify(
+                                'danger',
+                                _('Failed') + ': ' + ((res && res.error) || _('unknown')),
+                            );
+                        }
+                    })
+                    .catch(function () {
+                        wr.notify('danger', _('Failed') + ': ' + _('request rejected'));
+                    });
+            });
+            picker = pickerWrap;
+            iconPanel.appendChild(pickerWrap.el);
+            iconPanel.appendChild(
+                E(
+                    'div',
+                    { class: 'wr-hint' },
+                    _('Renaming the device automatically picks a matching icon.'),
+                ),
+            );
+            var iconBtn = E(
+                'button',
+                {
+                    type: 'button',
+                    class: 'wr-dev-icon-btn',
+                    title: _('Device icon'),
+                    click: function () {
+                        iconPanel.style.display =
+                            iconPanel.style.display === 'none' ? 'block' : 'none';
+                    },
+                },
+                [iconSvg, E('span', { class: 'wr-dev-icon-caret' })],
+            );
             var nameEditRow = E('div', { class: 'wr-dev-nameedit', style: 'display:none' }, [
                 nameInput,
                 E(
@@ -2403,8 +2812,15 @@ return view.extend({
                     {
                         class: 'btn cbi-button-positive',
                         click: function () {
+                            var nm = nameInput.value;
+                            // 输入名称时 picker 已自动匹配图标；手动点选的图标优先
+                            var icon = picker.get();
                             return wr
-                                .call('set_alias', { mac: clientKey(n), name: nameInput.value })
+                                .call('set_alias', {
+                                    mac: clientKey(n),
+                                    name: nm,
+                                    icon: icon,
+                                })
                                 .then(function (res) {
                                     self.modalOpen = false;
                                     ui.hideModal();
@@ -2414,7 +2830,7 @@ return view.extend({
                                     } else {
                                         wr.notify(
                                             'danger',
-                                            _('Failed') + ': ' + ((res && res.error) || 'unknown'),
+                                            _('Failed') + ': ' + ((res && res.error) || _('unknown')),
                                         );
                                     }
                                 })
@@ -2427,8 +2843,8 @@ return view.extend({
                 ),
             ]);
             var infoLines = [
-                E('div', {}, 'IPv4: ' + (n.ip || '-')),
-                E('div', {}, 'MAC: ' + (n.mac || '-').toUpperCase()),
+                E('div', {}, _('IPv4') + ': ' + (n.ip || '-')),
+                E('div', {}, _('MAC') + ': ' + (n.mac || '-').toUpperCase()),
                 E(
                     'div',
                     {},
@@ -2471,7 +2887,7 @@ return view.extend({
                                                         'danger',
                                                         _('Failed') +
                                                             ': ' +
-                                                            ((res && res.error) || 'unknown'),
+                                                            ((res && res.error) || _('unknown')),
                                                     );
                                             })
                                             .catch(function () {
@@ -2493,8 +2909,14 @@ return view.extend({
                 infoLines.push(E('div', {}, _('Device grouping') + ': ' + _('Manually separated')));
             body = E('div', { class: 'wr-dev' }, [
                 E('div', { class: 'wr-dev-head' }, [
-                    iconSvg,
-                    E('div', { class: 'wr-dev-title' }, n.name || n.mac),
+                    E('div', { class: 'wr-dev-head-main' }, [
+                        E('div', { class: 'wr-dev-title' }, n.name || n.mac),
+                        // 设备图标放在名称下方，点击后才展开图标选项
+                        E('div', { class: 'wr-dev-icon-line' }, [
+                            iconBtn,
+                            E('span', { class: 'wr-hint' }, _('Click to change icon')),
+                        ]),
+                    ]),
                     E(
                         'a',
                         {
@@ -2507,12 +2929,10 @@ return view.extend({
                         _('Edit name'),
                     ),
                 ]),
+                iconPanel,
                 E('div', { class: 'wr-dev-info' }, infoLines),
                 nameEditRow,
-                wifi ? E('div', { class: 'wr-dev-rates' }, [upSpan, downSpan]) : null,
-                self.statsBox(n),
-                self.scheduleBox(n).el,
-                self.appctlBox(n),
+                this.recentActionsBlock(n),
             ]);
             btns = [
                 E(
@@ -2533,26 +2953,48 @@ return view.extend({
         if (dlg)
             dlg.addEventListener('hide', function () {
                 self.modalOpen = false;
-                self._appRedraw = null;
-                self._statsRedraw = null;
-                self._ratesRedraw = null;
             });
+    },
+    // Redraw the topology when the LuCI theme (or its dark mode) changes.
+    watchTheme: function () {
+        if (this._themeWatch) return;
+        var self = this;
+        this._themeWatch = new MutationObserver(function () {
+            if (!self.modalOpen) self.redraw();
+        });
+        this._themeWatch.observe(document.documentElement, {
+            attributes: true,
+            attributeFilter: ['data-darkmode', 'data-theme', 'data-argon-mode'],
+        });
+        if (window.matchMedia) {
+            var mq = window.matchMedia('(prefers-color-scheme: dark)');
+            var onChange = function () {
+                if (!self.modalOpen) self.redraw();
+            };
+            if (mq.addEventListener) mq.addEventListener('change', onChange);
+            else if (mq.addListener) mq.addListener(onChange);
+        }
     },
     // ---- Page entry point ----
     render: function (data) {
         this.topo = data[0];
         this.status = data[1];
         this.logs = (data[2] && data[2].events) || [];
-        this.appctl = data[3] || null;
         this.logFilter = this.logFilter || { type: '', name: '', mac: '', info: '' };
         if (!this.themeId) {
             var saved = null;
             try {
                 saved = window.localStorage.getItem('wr.topo.theme');
             } catch (e) {}
-            this.themeId = THEMES[saved] ? saved : 'map';
+            this.themeId = THEMES[saved] ? saved : 'classic';
         }
+        this.watchTheme();
         poll.add(L.bind(this.fetch, this), 15);
+        if (this.themeId === 'map')
+            this.loadFloorplan().then(L.bind(this.redraw, this));
+        /* Draw the already-loaded data immediately instead of waiting for the
+         * first poll tick. */
+        window.setTimeout(L.bind(this.redraw, this), 0);
         var hint = null;
         if (!this.topo)
             hint = E(
@@ -2607,16 +3049,8 @@ return view.extend({
             sel.value = vm.themeId;
             return sel;
         }
-        return E('div', {}, [
+        return E('div', { class: 'wr-page', id: 'wr-topo-page' }, [
             wr.css(),
-            E('h2', {}, [
-                _('Network Management') + ' - ' + _('Network Topology'),
-                E(
-                    'a',
-                    { class: 'wr-donate-btn', click: L.bind(this.openDonate, this) },
-                    '用得爽，打个赏',
-                ),
-            ]),
             E('div', { id: 'wr-status' }, wr.statusBar(this.status || {})),
             hint,
             failed,
@@ -2637,7 +3071,7 @@ return view.extend({
                     _('Updated') + ' ' + wr.fmtTime(Math.floor(Date.now() / 1000)),
                 ),
                 E('label', { class: 'wr-theme-pick' }, [
-                    E('span', { class: 'wr-hint' }, _('主题')),
+                    E('span', { class: 'wr-hint' }, _('Theme')),
                     themeSel(this),
                 ]),
             ]),
@@ -2662,13 +3096,13 @@ return view.extend({
                                 this.renderLog();
                             }, this),
                         },
-                        [E('option', { value: '' }, '全部类型')],
+                        [E('option', { value: '' }, _('All types'))],
                     ),
                     E('input', {
                         type: 'text',
                         id: 'wr-flt-name',
                         class: 'cbi-input-text',
-                        placeholder: '设备名称',
+                        placeholder: _('Device name'),
                         input: L.bind(function (ev) {
                             this.logFilter.name = ev.target.value;
                             this.renderLog();
@@ -2678,7 +3112,7 @@ return view.extend({
                         type: 'text',
                         id: 'wr-flt-mac',
                         class: 'cbi-input-text',
-                        placeholder: 'MAC 地址',
+                        placeholder: _('MAC address'),
                         input: L.bind(function (ev) {
                             this.logFilter.mac = ev.target.value;
                             this.renderLog();
@@ -2688,13 +3122,13 @@ return view.extend({
                         type: 'text',
                         id: 'wr-flt-info',
                         class: 'cbi-input-text',
-                        placeholder: '详情关键词',
+                        placeholder: _('Detail keyword'),
                         input: L.bind(function (ev) {
                             this.logFilter.info = ev.target.value;
                             this.renderLog();
                         }, this),
                     }),
-                    E('button', { class: 'btn', click: L.bind(this.clearLogFilter, this) }, '清空'),
+                    E('button', { class: 'btn', click: L.bind(this.clearLogFilter, this) }, _('Clear')),
                 ]),
                 E('div', { id: 'wr-log', class: 'wr-log-scroll' }),
             ]),

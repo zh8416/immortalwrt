@@ -9,43 +9,84 @@
 'require baseclass';
 'require rpc';
 'require ui';
+
+/*
+ * LuCI's dom.append() converts null/undefined entries of a children array
+ * into the literal text nodes "null"/"undefined". Filter them out before
+ * handing the array to the original implementation.
+ */
+(function () {
+    if (typeof L === 'undefined' || !L.dom || typeof L.dom.append !== 'function') return;
+    if (L.dom.append._wrNullSafe) return;
+    var append = L.dom.append;
+    var wrapped = function (node, children) {
+        if (Array.isArray(children))
+            children = children.filter(function (child) {
+                return child !== null && child !== undefined;
+            });
+        return append.call(this, node, children);
+    };
+    wrapped._wrNullSafe = true;
+    try {
+        L.dom.append = wrapped;
+    } catch (e) {}
+})();
+
+var statusRpc = rpc.declare({ object: 'wifiroam', method: 'status' });
+var lastRole = null;
+var reloadStarted = false;
+
+// 等守护进程把角色切换后的初始化做完（role_ready 为 true）再刷新页面，
+// 避免重置角色时刷新过早，新页面提示“无法连接 wifiroamd”。
+function reloadWhenReady() {
+    if (reloadStarted) return;
+    reloadStarted = true;
+    var tries = 0;
+    function attempt() {
+        statusRpc()
+            .then(function (st) {
+                if (st && st.role_ready !== false) {
+                    window.location.reload();
+                } else {
+                    retry();
+                }
+            })
+            .catch(retry);
+    }
+    function retry() {
+        tries++;
+        if (tries > 40) {
+            // 兜底：守护进程长时间不可达也刷新一次，避免页面卡死
+            window.location.reload();
+            return;
+        }
+        window.setTimeout(attempt, 500);
+    }
+    attempt();
+}
+
+// 角色变化（主 AP 重置 / 子 AP 配对或退出组网）后整页重建，
+// 让按角色构建的面板立即切换到新状态。
+function noteRole(role) {
+    if (!role) return;
+    if (lastRole == null) {
+        lastRole = role;
+        return;
+    }
+    if (lastRole === role) return;
+    lastRole = role;
+    reloadWhenReady();
+}
+
 return baseclass.extend({
     css: function () {
-        this.watchDark();
         return E('link', {
             rel: 'stylesheet',
             href: L.resource('wifiroam/wifiroam.css') + '?v=' + this.CSS_VER,
         });
     },
-    CSS_VER: '20261115e',
-    isDark: function () {
-        var de = document.documentElement;
-        var dm = de.getAttribute('data-darkmode');
-        if (dm === 'true') return true;
-        if (dm === 'false') return false;
-        var t = de.getAttribute('data-theme');
-        if (t === 'dark') return true;
-        if (t === 'light') return false;
-        return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-    },
-    watchDark: function () {
-        if (this._darkWatch) return;
-        this._darkWatch = true;
-        var self = this;
-        var apply = function () {
-            if (document.body) document.body.classList.toggle('wr-dark', self.isDark());
-        };
-        apply();
-        new MutationObserver(apply).observe(document.documentElement, {
-            attributes: true,
-            attributeFilter: ['data-darkmode', 'data-theme'],
-        });
-        if (window.matchMedia) {
-            var mq = window.matchMedia('(prefers-color-scheme: dark)');
-            if (mq.addEventListener) mq.addEventListener('change', apply);
-            else if (mq.addListener) mq.addListener(apply);
-        }
-    },
+    CSS_VER: '20261211a',
+    reloadWhenReady: reloadWhenReady,
     // ubus: every daemon call goes through here (object 'wifiroam').
     call: function (method, args) {
         args = args || {};
@@ -56,27 +97,44 @@ return baseclass.extend({
     },
     // Same as call(), but a daemon failure resolves to null instead of rejecting.
     safeCall: function (method, args) {
-        return this.call(method, args).catch(function () {
-            return null;
-        });
+        return this.call(method, args)
+            .then(function (res) {
+                if (res && res.role) noteRole(res.role);
+                return res;
+            })
+            .catch(function () {
+                return null;
+            });
     },
-    notify: function (kind, msg) {
+    notify: function (kind, msg, opts) {
+        opts = opts || {};
         var host = document.getElementById('wr-toast-host');
         if (!host) {
             host = E('div', { id: 'wr-toast-host', class: 'wr-toast-host' });
             document.body.appendChild(host);
         }
+        var kids = [];
+        if (opts.loading) kids.push(E('span', { class: 'wr-spinner' }));
+        kids.push(E('span', { class: 'wr-toast-text' }, msg));
         var el = E(
             'div',
-            { class: 'wr-toast wr-toast-' + (kind || 'info'), title: _('Click to dismiss') },
-            msg,
+            {
+                class:
+                    'wr-toast wr-toast-' +
+                    (kind || 'info') +
+                    (opts.sticky ? ' wr-toast-loading' : ''),
+                title: opts.sticky ? null : _('Click to dismiss'),
+            },
+            kids,
         );
         host.appendChild(el);
-        var timer = window.setTimeout(function () {
-            dismiss();
-        }, 3000);
+        var timer = null;
+        if (!opts.sticky)
+            timer = window.setTimeout(function () {
+                dismiss();
+            }, 3000);
         function dismiss() {
-            window.clearTimeout(timer);
+            if (timer) window.clearTimeout(timer);
             if (!el.parentNode) return;
             el.classList.add('wr-toast-out');
             window.setTimeout(function () {
@@ -85,7 +143,12 @@ return baseclass.extend({
                     host.parentNode && host.parentNode.removeChild(host);
             }, 220);
         }
-        el.addEventListener('click', dismiss);
+        if (!opts.sticky) el.addEventListener('click', dismiss);
+        return { dismiss: dismiss, el: el };
+    },
+    // 常驻加载提示：动效圈圈一直显示到页面刷新或主动 dismiss
+    notifyLoading: function (msg) {
+        return this.notify('success', msg, { loading: true, sticky: true });
     },
     setBusy: function (el, on, label) {
         if (!el) return;
@@ -127,7 +190,7 @@ return baseclass.extend({
         var cls = { ok: 'wr-apply-ok', fail: 'wr-apply-fail', pending: 'wr-apply-pending' }[kind];
         return E('span', { class: cls || '' }, text);
     },
-    WD_SHORT: ['一', '二', '三', '四', '五', '六', '日'],
+    WD_SHORT: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
     weekdayText: function (days) {
         days = days || [];
         if (days.length === 7) return _('Every day');
@@ -142,7 +205,7 @@ return baseclass.extend({
         if (key === '6,7') return _('Weekend');
         return days
             .map(function (d) {
-                return this.WD_SHORT[d - 1] || d;
+                return this.WD_SHORT[d - 1] ? _(this.WD_SHORT[d - 1]) : d;
             }, this)
             .join(' ');
     },
@@ -164,7 +227,7 @@ return baseclass.extend({
                         btn.classList.toggle('active', k < 0);
                     },
                 },
-                lbl,
+                _(lbl),
             );
             el.appendChild(btn);
         });
@@ -234,7 +297,7 @@ return baseclass.extend({
         var el = E('div', { class: 'wr-sched' }, [
             E('div', { class: 'wr-sched-head' }, [
                 E('b', {}, _('Internet Schedule')),
-                E('label', { class: 'wr-appctl-switch' }, [enableCb, ' ' + _('Enable')]),
+                E('label', { class: 'wr-sched-switch' }, [enableCb, ' ' + _('Enable')]),
             ]),
             devSel
                 ? E('div', { class: 'wr-sched-row' }, [E('label', {}, _('Device')), devSel])
@@ -353,11 +416,11 @@ return baseclass.extend({
         if (sec == null || sec === '') return '-';
         sec = Math.floor(+sec);
         if (isNaN(sec) || sec <= 0) return '-';
-        if (sec < 60) return sec + '秒';
+        if (sec < 60) return _('%ds').format(sec);
         var h = Math.floor(sec / 3600),
             m = Math.floor((sec % 3600) / 60);
-        if (h > 0) return h + '小时' + m + '分';
-        return m + '分';
+        if (h > 0) return _('%dh %dm').format(h, m);
+        return _('%dm').format(m);
     },
     fmtBytes: function (b) {
         b = Math.floor(+b || 0);
@@ -373,17 +436,17 @@ return baseclass.extend({
         var d = Math.floor(sec / 86400),
             h = Math.floor((sec % 86400) / 3600),
             m = Math.floor((sec % 3600) / 60);
-        if (d > 0) return d + 'd ' + h + 'h';
-        if (h > 0) return h + 'h ' + m + 'm';
-        return m + 'm';
+        if (d > 0) return _('%dd %dh').format(d, h);
+        if (h > 0) return _('%dh %dm').format(h, m);
+        return _('%dm').format(m);
     },
     fmtAge: function (ts) {
         if (!ts) return '-';
         var s = Math.floor(Date.now() / 1000) - +ts;
         if (s < 0) s = 0;
-        if (s < 60) return s + 's';
-        if (s < 3600) return Math.floor(s / 60) + 'm';
-        return Math.floor(s / 3600) + 'h';
+        if (s < 60) return _('%ds').format(s);
+        if (s < 3600) return _('%dm').format(Math.floor(s / 60));
+        return _('%dh').format(Math.floor(s / 3600));
     },
     rssiClass: function (rssi) {
         if (rssi == null) return '';
@@ -394,10 +457,14 @@ return baseclass.extend({
     rssiText: function (rssi) {
         return rssi != null ? rssi + ' dBm' : '-';
     },
+    roleText: function (role) {
+        return (
+            { cap: _('Main AP'), sap: _('Sub AP'), unconfigured: _('Unconfigured') }[role] ||
+            _('Unconfigured')
+        );
+    },
     roleBadge: function (role) {
-        var label =
-            { cap: _('Main AP'), sap: _('Sub AP'), unconfigured: _('Unconfigured') }[role] || role;
-        return E('span', { class: 'wr-badge wr-badge-' + role }, label);
+        return E('span', { class: 'wr-badge wr-badge-' + role }, this.roleText(role));
     },
     connText: function (conn) {
         if (!conn) return '-';
