@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=LuCI support for meshctl (mesh networking)
-LUCI_DESCRIPTION:=Overview and diagnostics pages for the meshctl mesh suite
+LUCI_DESCRIPTION:=Backhaul status and diagnostics for the meshctl mesh suite
 LUCI_DEPENDS:=+meshctl +luci-base
 LUCI_PKGARCH:=all
 

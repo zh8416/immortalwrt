@@ -13,9 +13,9 @@ return view.extend({
 		var body = E('div', { 'id': 'meshctl-diagnose-body' });
 
 		var container = E('div', { 'class': 'cbi-map' }, [
-			E('h2', {}, [ _('无线组网 · 诊断') ]),
+			E('h2', {}, [ _('无线组网 · 状态与诊断') ]),
 			E('div', { 'class': 'cbi-map-descr' }, [
-				_('回程切换历史、系统日志与原始状态快照。排查"拔线后多久切过去""为什么没切"时先看这里。')
+				_('本机角色、回程链路、切换历史与日志。拓扑/终端管理见「网络 → Mesh」，本页只用于排障。')
 			]),
 			body
 		]);
@@ -83,6 +83,23 @@ return view.extend({
 			[ _('桥设备'), mc.esc((d.self || {}).brdev || '—') ]
 		]);
 
+		/* ---- 本机与服务（原总览页的信息，合并到这里） ---- */
+		var s = d.self || {};
+		var isCap = s.role === 'cap';
+		var selfFacts = mc.kv([
+			[ _('角色'), isCap ? mc.badge(_('主节点 CAP'), 'label success')
+			                  : mc.badge(_('子节点 RE'), 'label') ],
+			[ _('节点 ID'), mc.esc(s.node_id || '—') ],
+			[ _('型号'), mc.esc(s.board || '—') ],
+			[ _('驱动'), (s.drivers || []).map(function(x) { return mc.badge(x, 'label'); }).join(' ') || '—' ],
+			[ _('地址'), mc.esc(s.br_ip || '—') ],
+			[ _('上级 CAP'), isCap ? null : mc.esc(s.cap_ip || '—') ]
+		]);
+		var svcFacts = mc.kv((d.services || []).map(function(x) {
+			return [ mc.esc(x.name), x.running ? mc.badge(_('运行中'), 'label success')
+			                                 : mc.badge(_('未运行'), 'label warning') ];
+		}));
+
 		/* ---- 系统日志 ---- */
 		var sys = (d.syslog || []).slice().reverse();
 		var sysHtml = sys.length
@@ -100,7 +117,11 @@ return view.extend({
 			'<pre style="max-height:420px;overflow:auto;font-size:12px;line-height:1.45;' +
 			'white-space:pre-wrap;word-break:break-all;margin-top:8px">' + mc.esc(raw) + '</pre></details>';
 
-		return mc.grid([ mc.card(_('链路要点'), facts) ])
+		return mc.grid([
+				mc.card(_('本机'), selfFacts),
+				mc.card(_('链路要点'), facts),
+				mc.card(_('服务状态'), svcFacts)
+			])
 		     + logCard
 		     + '<h3 style="margin-top:18px">' + _('系统日志') + '</h3>' +
 		       '<div class="cbi-map-descr" style="margin-bottom:6px">' +
