@@ -82,9 +82,20 @@ meshctl_topo_rebuild() {
 # ============ MQTT 配置分发 ============
 
 # 下发配置到 RE（通过 MQTT）
+#
+# 只在配置内容变化时打日志：这个函数由主循环每 10s 调用一次，无条件打日志
+# 会把 syslog 刷满（诊断页里 20 条全是同一句），真正的事件反而被冲掉。
+# 内容不变时仍然照常重发——MQTT 是 at-most-once，RE 掉线重连后需要这份配置。
 meshctl_distribute_config() {
     local config_json=$(meshctl_build_config_json)
-    meshctl_log "distributing config via MQTT $MQTT_CAP_CONFIG"
+    local stamp_file="${MESHCTL_STATE_DIR:-/tmp/meshctl}/.last_config"
+    local stamp
+    stamp=$(printf '%s' "$config_json" | md5sum 2>/dev/null | cut -d' ' -f1)
+    if [ "$stamp" != "$(cat "$stamp_file" 2>/dev/null)" ]; then
+        meshctl_log "distributing config via MQTT $MQTT_CAP_CONFIG"
+        mkdir -p "$(dirname "$stamp_file")" 2>/dev/null
+        printf '%s\n' "$stamp" > "$stamp_file" 2>/dev/null
+    fi
     mosquitto_pub -h 127.0.0.1 -p 1883 -t "$MQTT_CAP_CONFIG" -m "$config_json" 2>/dev/null
 }
 
@@ -117,11 +128,21 @@ meshctl_sub_re_status() {
     # 注意：不能用 -C 0（mosquitto_sub 报 Invalid message count "0" 立即退出）
     while true; do
         mosquitto_sub -h 127.0.0.1 -p 1883 -t "$MQTT_RE_STATUS" 2>/dev/null | while read -r status_json; do
-            meshctl_log "received RE status: $status_json"
             # 按节点 id 覆盖写（避免碎片），id 从 JSON 提取
             local nid
             nid=$(echo "$status_json" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
             [ -z "$nid" ] && nid="re-$(date +%s)"
+            # seen：CAP 本地接收时间。节点自报的 timestamp 用的是各自的时钟，
+            # 实测两台 RE 相差可达 1 小时，直接拿它判断"多久没上报"会误报离线。
+            local seen=$(date +%s)
+            status_json=$(printf '%s' "$status_json" | sed "s/}\$/,\"seen\":$seen}/")
+            # 心跳日志只在节点首次出现或关键字段变化时打：每 5 秒一条会把
+            # syslog 冲满，真正的事件反而看不到
+            local prev=""
+            [ -f "$MESHCTL_NODES_DIR/$nid.json" ] && prev=$(cat "$MESHCTL_NODES_DIR/$nid.json" 2>/dev/null)
+            local cur_key=$(printf '%s' "$status_json" | sed -n 's/.*"role":"\([^"]*\)","board":"\([^"]*\)".*/\1\/\2/p')
+            local prev_key=$(printf '%s' "$prev" | sed -n 's/.*"role":"\([^"]*\)","board":"\([^"]*\)".*/\1\/\2/p')
+            [ "$cur_key" != "$prev_key" ] && meshctl_log "RE online/updated: $status_json"
             echo "$status_json" > "$MESHCTL_NODES_DIR/$nid.json"
             # 重建拓扑（CAP + 所有 RE）
             meshctl_topo_rebuild

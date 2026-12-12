@@ -41,6 +41,11 @@ return view.extend({
 
 		/* ---- 切换历史（日志按时间正序，展示时倒序） ---- */
 		var log = (d.uplink_log || []).slice().reverse();
+		var isCap = ((d.self || {}).role === 'cap');
+		var emptyHint = isCap
+			? _('主节点不运行回程守护（有线/无线切换只发生在子节点上）')
+			: _('暂无记录（守护未启动或尚未发生切换）');
+
 		var logRows = log.length
 			? log.map(function(row) {
 				var t = row.t || '';
@@ -56,7 +61,7 @@ return view.extend({
 						(/addif/.test(msg) ? _('切无线') : (/delif/.test(msg) ? _('切有线') : _('事件'))) +
 					'</span></td></tr>';
 			}).join('')
-			: '<tr><td colspan="3" style="opacity:.6">' + _('暂无记录（守护未启动或尚未发生切换）') + '</td></tr>';
+			: '<tr><td colspan="3" style="opacity:.6">' + emptyHint + '</td></tr>';
 
 		var logCard = '<h3>' + _('回程切换历史') + '</h3>' +
 			'<div class="cbi-map-descr" style="margin-bottom:6px">' +

@@ -66,7 +66,7 @@ return view.extend({
 			[ _('对端'), mc.esc(p.mac || '—') ],
 			[ _('信号'), '<span class="' + sig[1] + '">' + mc.esc(sig[0]) + '</span>' +
 			             (p.signal_avg != null ? ' <span style="opacity:.6">(' + _('均值') + ' ' + p.signal_avg + ')</span>' : '') ],
-			[ _('协商速率'), p.tx_bitrate != null ? mc.esc(p.tx_bitrate + ' Mbps') : '—' ],
+			[ _('当前速率'), p.tx_bitrate != null ? mc.esc(p.tx_bitrate + ' Mbps') : '—' ],
 			[ _('收发'), mc.esc(mc.fmtBytes(p.rx_bytes) + ' / ' + mc.fmtBytes(p.tx_bytes)) ],
 			[ _('空闲'), p.inactive_ms != null ? mc.esc(p.inactive_ms + ' ms') : '—' ]
 		]) + '<div style="margin-top:10px;font-size:12px;opacity:.7;line-height:1.5">' +
@@ -109,11 +109,16 @@ return view.extend({
 		if (!topo || !topo.nodes || !topo.nodes.length)
 			return '';
 
-		var now = Math.floor(Date.now() / 1000);
+		/* 用设备自己的时间：浏览器/电脑与路由器时钟经常不一致（实测差 1 小时），
+		   混用两个时钟会把"刚刚上报"算成"1 小时前" */
+		var now = (d.now != null) ? d.now : Math.floor(Date.now() / 1000);
 		var selfId = (d.self || {}).node_id;
 
 		var rows = topo.nodes.map(function(n) {
-			var age = n.timestamp ? (now - n.timestamp) : null;
+			/* seen 是 CAP 的本地接收时间（可靠）；timestamp 是节点自报时钟
+			   （实测两台 RE 相差可达 1 小时），优先用 seen 判断新鲜度 */
+			var ref = (n.seen != null) ? n.seen : n.timestamp;
+			var age = ref ? (now - ref) : null;
 			var ageTxt = (age == null) ? '—'
 				: (age < 90 ? _('刚刚') : (age < 3600 ? Math.round(age / 60) + ' ' + _('分钟前')
 				: Math.round(age / 3600) + ' ' + _('小时前')));
@@ -141,7 +146,7 @@ return view.extend({
 			'</tr></thead><tbody>' + rows + '</tbody></table>' +
 			'<div class="cbi-map-descr" style="margin-top:8px">' +
 				_('信号为各节点自报值，当前实现尚未采集真实 RSSI（固定 -70），仅作占位；') +
-				_('上报时间用的是节点自报时钟，节点间时钟不同步时会显示偏差。') +
+				_('上报时间以主节点本地接收时间为准，不受各节点时钟差异影响。') +
 			'</div>';
 	},
 

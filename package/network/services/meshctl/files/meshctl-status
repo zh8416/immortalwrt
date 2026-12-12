@@ -145,10 +145,12 @@ if [ -f /tmp/meshctl-uplinkd.log ]; then
 fi
 
 # ---------------------------------------------------------------- 系统日志（最近 20 条 meshctl 相关）
-# 过滤掉每条 RE 心跳，否则日志里全是同一个 JSON，诊断页没有可读性
+# 过滤周期性噪声（每条 RE 心跳、每次配置重发），否则 20 条里全是同一句，
+# 真正的事件（切换、配置变更、错误）会被冲掉。
 SYSLOG=""
 SYSLOG=$(logread -e meshctl 2>/dev/null \
 	| grep -v 'received RE status' \
+	| grep -v 'distributing config via MQTT' \
 	| tail -n 20 \
 	| sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\r//g' \
 	| awk '{printf "%s{\"t\":\"%s\"}", (NR>1?",":""), $0}')
@@ -164,6 +166,7 @@ fi
 # ---------------------------------------------------------------- 输出
 cat <<EOF
 {
+  "now": $(date +%s),
   "self": {
     "role": $(jstr "$ROLE"),
     "node_id": $(jstr "$NODE_ID"),
