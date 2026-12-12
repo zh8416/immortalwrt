@@ -65,23 +65,15 @@ meshctl_apply_config() {
     local config_json="$1"
     meshctl_log "applying config from CAP"
 
-    # 解析 JSON（用 jq 如果可用，否则 grep/sed 简化解析）
-    if command -v jq >/dev/null 2>&1; then
-        local mesh_ssid=$(echo "$config_json" | jq -r '.mesh_ssid // empty')
-        local mesh_key=$(echo "$config_json" | jq -r '.mesh_key // empty')
-        local reject_rssi=$(echo "$config_json" | jq -r '.reject_rssi // empty')
-        local kick_rssi=$(echo "$config_json" | jq -r '.kick_rssi // empty')
-        local hysteresis=$(echo "$config_json" | jq -r '.hysteresis // empty')
-        local roam_enabled=$(echo "$config_json" | jq -r '.roam_enabled // empty')
-    else
-        # fallback：shell 解析（简单场景）
-        mesh_ssid=$(echo "$config_json" | grep -oP '"mesh_ssid":\s*"\K[^"]+')
-        mesh_key=$(echo "$config_json" | grep -oP '"mesh_key":\s*"\K[^"]+')
-        reject_rssi=$(echo "$config_json" | grep -oP '"reject_rssi":\s*\K-?[0-9]+')
-        kick_rssi=$(echo "$config_json" | grep -oP '"kick_rssi":\s*\K-?[0-9]+')
-        hysteresis=$(echo "$config_json" | grep -oP '"hysteresis":\s*\K-?[0-9]+')
-        roam_enabled=$(echo "$config_json" | grep -oP '"roam_enabled":\s*\K[01]')
-    fi
+    # 解析 JSON：统一用 sed（BusyBox 兼容，不依赖 jq，也不支持 grep -oP）
+    # 字符串字段
+    local mesh_ssid=$(echo "$config_json" | sed -n 's/.*"mesh_ssid":"\([^"]*\)".*/\1/p')
+    local mesh_key=$(echo "$config_json" | sed -n 's/.*"mesh_key":"\([^"]*\)".*/\1/p')
+    # 数字字段（可负）
+    local reject_rssi=$(echo "$config_json" | sed -n 's/.*"reject_rssi":\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
+    local kick_rssi=$(echo "$config_json" | sed -n 's/.*"kick_rssi":\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
+    local hysteresis=$(echo "$config_json" | sed -n 's/.*"hysteresis":\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
+    local roam_enabled=$(echo "$config_json" | sed -n 's/.*"roam_enabled":\([01]\).*/\1/p')
 
     # 应用漫游阈值到 UCI
     [ -n "$reject_rssi" ] && uci set meshctl.cfg.reject_rssi="$reject_rssi"

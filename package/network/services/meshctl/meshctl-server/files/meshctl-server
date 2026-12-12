@@ -55,17 +55,24 @@ meshctl_collect_local_status() {
     echo "$load $clients"
 }
 
-# 更新拓扑（加入 RE 节点）
-meshctl_topo_add_node() {
-    local node_id="$1"
-    local node_json="$2"
-    # 简单追加到 nodes 数组（用 jq 如果可用，否则 shell 拼接）
-    if command -v jq >/dev/null 2>&1; then
-        jq --argjson node "$node_json" '.nodes += [$node] | .updated = (now|floor)' "$MESHCTL_TOPO_FILE" > "$MESHCTL_TOPO_FILE.tmp" && mv "$MESHCTL_TOPO_FILE.tmp" "$MESHCTL_TOPO_FILE"
-    else
-        # fallback：shell 拼接（简单场景）
-        meshctl_log "jq not available, skipping topology update for $node_id"
-    fi
+# 重建拓扑文件：CAP 自身 + nodes 目录下所有 RE 节点（纯 shell，不依赖 jq）
+meshctl_topo_rebuild() {
+    local cap_id="cap-$(meshctl_detect_board | tr ',' '-')"
+    local cap_load=$(cut -d' ' -f1 /proc/loadavg)
+    local cap_board=$(meshctl_detect_board)
+    local cap_driver=$(meshctl_detect_wifi_driver)
+    local nodes
+    nodes=$(printf '{"id":"%s","role":"cap","board":"%s","driver":"%s","rssi":0,"load":%s,"clients":0,"parent":null}' \
+        "$cap_id" "$cap_board" "$cap_driver" "$cap_load")
+
+    local f j
+    for f in "$MESHCTL_NODES_DIR"/*.json; do
+        [ -f "$f" ] || continue
+        j=$(cat "$f" 2>/dev/null)
+        [ -n "$j" ] && nodes="$nodes,$j"
+    done
+
+    printf '{"nodes":[%s],"updated":%s}\n' "$nodes" "$(date +%s)" > "$MESHCTL_TOPO_FILE"
 }
 
 # ============ MQTT 配置分发 ============
@@ -102,10 +109,13 @@ meshctl_sub_re_status() {
     # 注意：不能用 -C 0（mosquitto_sub 报 Invalid message count "0" 立即退出）
     mosquitto_sub -h 127.0.0.1 -p 1883 -t "$MQTT_RE_STATUS" 2>/dev/null | while read -r status_json; do
         meshctl_log "received RE status: $status_json"
-        # 解析 RE 状态并更新拓扑（简化：记录到节点文件）
-        echo "$status_json" > "$MESHCTL_NODES_DIR/re-$(date +%s%N).json"
-        # 保留最近 10 个状态文件
-        ls -t "$MESHCTL_NODES_DIR"/re-*.json 2>/dev/null | tail -n +11 | xargs rm -f 2>/dev/null
+        # 按节点 id 覆盖写（避免碎片），id 从 JSON 提取
+        local nid
+        nid=$(echo "$status_json" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+        [ -z "$nid" ] && nid="re-$(date +%s)"
+        echo "$status_json" > "$MESHCTL_NODES_DIR/$nid.json"
+        # 重建拓扑（CAP + 所有 RE）
+        meshctl_topo_rebuild
     done
 }
 
