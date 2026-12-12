@@ -87,7 +87,7 @@ jobs:
         run: |
           cp all.config .config
           for p in wifiroam luci-app-wifiroam luci-i18n-wifiroam-zh-cn \
-                   libnetfilter-queue1 ucode-mod-socket; do
+                   libnetfilter-queue ucode-mod-socket; do
             sed -i "/^# CONFIG_PACKAGE_${p} is not set/d" .config
             sed -i "/^CONFIG_PACKAGE_${p}=/d" .config
             echo "CONFIG_PACKAGE_${p}=y" >> .config
