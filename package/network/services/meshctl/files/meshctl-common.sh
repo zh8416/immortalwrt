@@ -12,20 +12,30 @@ meshctl_detect_board() {
 }
 
 # 检测 WiFi 驱动代际：ath12k (Wi-Fi7) 或 ath11k (Wi-Fi6)
+# 不能只看 lsmod：all.config 全量编译时 kmod-ath12k 也会被装进 ath11k 机型，
+# AX1800 实测 lsmod 里 ath12k 与 ath11k 同时存在，但 ath12k 没绑定任何 phy。
+# 唯一可靠依据是 /sys/class/ieee80211/*/device/driver 指向的真实模块。
 meshctl_detect_wifi_driver() {
-    # 优先看加载的模块
-    if lsmod 2>/dev/null | grep -q '^ath12k'; then
-        echo "ath12k"
-    elif lsmod 2>/dev/null | grep -q '^ath11k'; then
-        echo "ath11k"
-    else
-        # fallback: 按 board 推断
-        local board=$(meshctl_detect_board)
-        case "$board" in
-            *be7000*|*be10000*) echo "ath12k" ;;
-            *ax3600*|*ax1800*)  echo "ath11k" ;;
-            *)                  echo "ath11k" ;;  # 默认保守
+    local p d
+    for p in /sys/class/ieee80211/phy*; do
+        [ -e "$p" ] || continue
+        d=$(basename "$(readlink -f "$p/device/driver" 2>/dev/null)" 2>/dev/null)
+        case "$d" in
+            ath12k*) echo "ath12k"; return 0 ;;
+            ath11k*) echo "ath11k"; return 0 ;;
         esac
+    done
+    # fallback 1：按板型推断（仍比 lsmod 可靠）
+    local board=$(meshctl_detect_board)
+    case "$board" in
+        *be7000*|*be10000*) echo "ath12k"; return 0 ;;
+        *ax3600*|*ax1800*)  echo "ath11k"; return 0 ;;
+    esac
+    # fallback 2：最后才退回 lsmod
+    if lsmod 2>/dev/null | grep -q ' ath12k '; then
+        echo "ath12k"
+    else
+        echo "ath11k"
     fi
 }
 
