@@ -261,12 +261,16 @@ create_network() {
     # mesh 密钥：全新 CAP 由 defaults 已随机生成；这里再兜底确保非空
     meshctl_backhaul_key >/dev/null 2>&1
 
-    # 后台应用网络 + 切换服务角色 + 通知 setupd 收尾（延迟让 CGI 先返回页面）
+    # 后台应用网络 + 切换服务角色 + 自包含收尾。
+    # 关键教训（2026-12-13 实机）：旧版把收尾交给 setupd 主循环检测 setup.state
+    # 触发 setup_cleanup，但后台子 shell 里 meshctl-server restart 一旦卡住、
+    # 或子 shell 被 uhttpd 回收，echo done 就写不进去，setup_cleanup 永远不触发
+    # ——结果 setup AP 不删、configured 不标记、主 dnsmasq 不恢复（LAN DHCP 全断）。
+    # 新版让收尾自包含：不依赖 setupd，自己删 setup AP、停 helper、恢复主服务。
     (
         sleep 2
         /etc/init.d/network reload >/dev/null 2>&1
         wifi reload >/dev/null 2>&1
-        /etc/init.d/dnsmasq reload >/dev/null 2>&1
         # 角色已从 re 切到 cap：停掉 RE 专属服务，启动 CAP 的 server
         /etc/init.d/meshctl-agent stop >/dev/null 2>&1
         /etc/init.d/meshctl-agent disable >/dev/null 2>&1
@@ -276,9 +280,25 @@ create_network() {
         /etc/init.d/mosquitto start >/dev/null 2>&1
         /etc/init.d/meshctl-server enable >/dev/null 2>&1
         /etc/init.d/meshctl-server restart >/dev/null 2>&1
+        # 收尾：停 setupd、删 setup AP/sta、恢复主 dnsmasq（配网期被停）、
+        # 从防火墙移除 setup、标记 configured。全部自包含，不等 setupd。
+        /etc/init.d/meshctl-setupd stop >/dev/null 2>&1
+        /etc/init.d/meshctl-setupd disable >/dev/null 2>&1
+        for p in /proc/[0-9]*; do
+            c=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
+            case "$c" in *meshctl-setup-dnsmasq*) kill "${p#/proc/}" >/dev/null 2>&1 ;; esac
+        done
+        uci -q delete wireless.setup_ap
+        uci -q delete wireless.setup_sta
+        uci -q delete network.setup
+        uci -q delete network.setup_sta
+        uci commit wireless
+        uci commit network
+        # 主 dnsmasq 配网期被 setupd 停掉，这里必须 restart（reload 对 stopped 无效）
+        /etc/init.d/dnsmasq restart >/dev/null 2>&1
         meshctl_mark_configured
         echo "done at $(date +%H:%M:%S) role=cap lan=$lan_ip" > "$SETUP_STATE"
-        log "create success: lan=$lan_ip dhcp=$dhstart+$dhlimit, services switched to CAP"
+        log "create success: lan=$lan_ip dhcp=$dhstart+$dhlimit, services switched to CAP, setup cleaned"
     ) >/dev/null 2>&1 &
     return 0
 }
