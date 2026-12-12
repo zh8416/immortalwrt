@@ -133,12 +133,15 @@ meshctl_reset_configured() {
     uci -q commit meshctl
 }
 
-# auto 模式：有 CAP_IP 且能连上是 RE；探不到时按 auto_role 决定升主还是待配网
+# auto 模式判定
+#   cap_ip 有值   -> re（明确指定了上级，即便 CAP 暂时没起来也不升主，
+#                    否则开机顺序一错两台都成 CAP，两个 broker 抢 1883）
+#   cap_ip 为空   -> auto_role=1 升 cap（首台），auto_role=0 保持 re 待配网
 meshctl_resolve_role() {
     local role=$(meshctl_role)
     if [ "$role" = "auto" ]; then
         local cap_ip=$(meshctl_get cap_ip)
-        if [ -n "$cap_ip" ] && ping -c1 -W2 "$cap_ip" >/dev/null 2>&1; then
+        if [ -n "$cap_ip" ]; then
             echo "re"
         elif [ "$(meshctl_get auto_role)" = "0" ]; then
             echo "re"
@@ -169,6 +172,18 @@ meshctl_roam_thresholds() {
 # ============ 日志 ============
 meshctl_log() {
     logger -t meshctl "$@"
+}
+
+# 判断某个命令行模式是否还在跑（看门狗用）
+# busybox 不一定带 pgrep，缺省时退回 ps + grep
+meshctl_proc_alive() {
+    local pattern="$1"
+    [ -z "$pattern" ] && return 1
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -f "$pattern" >/dev/null 2>&1
+    else
+        ps 2>/dev/null | grep -F "$pattern" | grep -qv 'grep'
+    fi
 }
 
 # ============ 状态文件（参考小米 /var/run/topomon/） ============

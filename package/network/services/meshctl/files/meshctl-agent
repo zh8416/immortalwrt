@@ -100,7 +100,7 @@ meshctl_apply_config() {
 
 # ============ MQTT 同步 ============
 
-# 订阅 CAP 配置下发
+# 订阅 CAP 配置下发（后台循环，断线自动重连）
 meshctl_sub_cap_config() {
     local cap_ip=$(meshctl_get cap_ip)
     local mqtt_port=$(meshctl_get mqtt_port)
@@ -108,8 +108,13 @@ meshctl_sub_cap_config() {
 
     meshctl_log "subscribing CAP config on $cap_ip:$mqtt_port $MQTT_CAP_CONFIG"
     # 注意：不能用 -C 0（mosquitto_sub 报 Invalid message count "0" 立即退出）
-    mosquitto_sub -h "$cap_ip" -p "$mqtt_port" -t "$MQTT_CAP_CONFIG" 2>/dev/null | while read -r config_json; do
-        meshctl_apply_config "$config_json"
+    # 开机时 CAP 可能还没起来，这里必须循环重连，不能连不上就退出
+    while true; do
+        mosquitto_sub -h "$cap_ip" -p "$mqtt_port" -t "$MQTT_CAP_CONFIG" 2>/dev/null | while read -r config_json; do
+            meshctl_apply_config "$config_json"
+        done
+        meshctl_log "cap_config subscription ended, retry in 10s"
+        sleep 10
     done
 }
 
@@ -167,16 +172,23 @@ meshctl_agent_main() {
 
     meshctl_log "agent start: board=$board driver=$driver role=$role"
 
-    # 仅 RE 角色运行 agent
+    # 仅 RE 角色运行 agent；角色被改走时待机等回来，直接 return 会让
+    # procd 当成崩溃反复拉起
     if [ "$role" != "re" ]; then
-        meshctl_log "role is $role, not re; agent idle"
-        return 0
+        meshctl_log "role is $role, not re; agent standby"
+        while [ "$(meshctl_resolve_role)" != "re" ]; do
+            sleep 60
+        done
     fi
 
+    # cap_ip 未配时待机（等 Web / 配网写入），不要退出
     local cap_ip=$(meshctl_get cap_ip)
     if [ -z "$cap_ip" ]; then
-        meshctl_log "cap_ip not configured, agent idle"
-        return 0
+        meshctl_log "cap_ip not configured, waiting for setup"
+        while [ -z "$(meshctl_get cap_ip)" ]; do
+            sleep 10
+        done
+        cap_ip=$(meshctl_get cap_ip)
     fi
 
     meshctl_log "connecting to CAP at $cap_ip"
@@ -199,6 +211,15 @@ meshctl_agent_main() {
     meshctl_roam_orchestrate &
 
     meshctl_log "meshctl-agent ready (RE)"
+
+    # 常驻看门狗：main 返回会让脚本退出，procd 当成崩溃反复重启
+    while true; do
+        sleep 30
+        if ! meshctl_proc_alive "mosquitto_sub.*meshctl/cap/config"; then
+            meshctl_log "cap_config subscription lost, restarting"
+            meshctl_sub_cap_config &
+        fi
+    done
 }
 
 # procd 入口

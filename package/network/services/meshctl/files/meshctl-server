@@ -111,19 +111,24 @@ meshctl_build_config_json() {
         "$bh_ssid" "$bh_key" "$bh_band" "$bh_width" "$reject_rssi" "$kick_rssi" "$hysteresis" "$roam_enabled"
 }
 
-# 订阅 RE 状态上报（后台循环）
+# 订阅 RE 状态上报（后台循环，断线自动重连）
 meshctl_sub_re_status() {
     meshctl_log "subscribing RE status on $MQTT_RE_STATUS"
     # 注意：不能用 -C 0（mosquitto_sub 报 Invalid message count "0" 立即退出）
-    mosquitto_sub -h 127.0.0.1 -p 1883 -t "$MQTT_RE_STATUS" 2>/dev/null | while read -r status_json; do
-        meshctl_log "received RE status: $status_json"
-        # 按节点 id 覆盖写（避免碎片），id 从 JSON 提取
-        local nid
-        nid=$(echo "$status_json" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-        [ -z "$nid" ] && nid="re-$(date +%s)"
-        echo "$status_json" > "$MESHCTL_NODES_DIR/$nid.json"
-        # 重建拓扑（CAP + 所有 RE）
-        meshctl_topo_rebuild
+    while true; do
+        mosquitto_sub -h 127.0.0.1 -p 1883 -t "$MQTT_RE_STATUS" 2>/dev/null | while read -r status_json; do
+            meshctl_log "received RE status: $status_json"
+            # 按节点 id 覆盖写（避免碎片），id 从 JSON 提取
+            local nid
+            nid=$(echo "$status_json" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+            [ -z "$nid" ] && nid="re-$(date +%s)"
+            echo "$status_json" > "$MESHCTL_NODES_DIR/$nid.json"
+            # 重建拓扑（CAP + 所有 RE）
+            meshctl_topo_rebuild
+        done
+        # broker 重启或订阅断开时重连，避免一次抖动就永久失去订阅
+        meshctl_log "re_status subscription ended, retry in 10s"
+        sleep 10
     done
 }
 
@@ -144,10 +149,13 @@ meshctl_server_main() {
 
     meshctl_log "server start: board=$board driver=$driver role=$role"
 
-    # 仅 CAP 角色运行 server
+    # 仅 CAP 角色运行 server；角色被改走时待机等回来，直接 return 会让
+    # procd 当成崩溃反复拉起
     if [ "$role" != "cap" ]; then
-        meshctl_log "role is $role, not cap; server idle"
-        return 0
+        meshctl_log "role is $role, not cap; server standby"
+        while [ "$(meshctl_resolve_role)" != "cap" ]; do
+            sleep 60
+        done
     fi
 
     # 1. 启动 mosquitto broker（配置同步）
@@ -176,6 +184,16 @@ meshctl_server_main() {
     meshctl_distribute_config
 
     meshctl_log "meshctl-server ready (CAP)"
+
+    # 常驻看门狗：main 一旦返回脚本就退出，procd 会当成崩溃反复重启，
+    # 这里保持前台存活，并拉起意外退出的订阅进程
+    while true; do
+        sleep 30
+        if ! meshctl_proc_alive "mosquitto_sub.*meshctl/re/status"; then
+            meshctl_log "re_status subscription lost, restarting"
+            meshctl_sub_re_status &
+        fi
+    done
 }
 
 # procd 入口
