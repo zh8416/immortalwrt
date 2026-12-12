@@ -1,16 +1,16 @@
 #!/bin/sh
-# meshctl-setup-cgi - 配网页面后端（由独立 uhttpd 以 CGI 方式调用）
+# meshctl-setup-cgi - 首次引导向导后端（独立 uhttpd 以 CGI 方式调用）
 #
-# GET  /cgi-bin/setup            -> 返回配网页面 HTML
-# POST /cgi-bin/setup (action=join&ssid=&key=) -> 配置 station 连接主路由
+# 品牌路由式的首次开机向导，两条路径：
+#   action=create  -> 本机当主路由：配置 LAN IP / DHCP 范围 / 三频 SSID+密码
+#   action=join    -> 本机作子节点：填入主路由 2.4G WiFi，station 连上 -> 领密钥建 mesh
 #
-# 配网流程：
-#   1. 用户填入主路由 2.4G 的 SSID/密码
-#   2. 本脚本把 setup_sta 设为 sta 模式并写入凭据、ifup
-#   3. station 连上 CAP -> 通过 DHCP 拿到 IP -> agent 的 MQTT 流程自动领 mesh 密钥
-#   4. 检测到 wireless.mesh_bh.key 已与 CAP 同步（非空且非本地随机值）后，
-#      写 /var/run/meshctl/setup.state = done，由 setupd 收尾清理
-# 说明：本 CGI 不直接做密钥协商，只负责「让 station 连上 + 等待 agent 领密钥」。
+# GET  /cgi-bin/setup             -> 首页（两个选项，按角色推荐）
+# GET  /cgi-bin/setup?action=create|join -> 对应表单
+# POST /cgi-bin/setup             -> action=create|join 处理
+# GET  /cgi-bin/setup?action=status -> 轮询结果
+#
+# 成功后写 /var/run/meshctl/setup.state = done，由 setupd 收尾清理配网 AP。
 
 . /lib/functions.sh 2>/dev/null
 . /usr/share/meshctl/meshctl-common.sh 2>/dev/null
@@ -19,6 +19,17 @@ SETUP_STATE=/var/run/meshctl/setup.state
 LOG_TAG="meshctl-setupd"
 log() { logger -t "$LOG_TAG" "cgi: $*"; }
 
+ROLE=$(meshctl_resolve_role 2>/dev/null)
+[ -n "$ROLE" ] || ROLE=$(uci -q get meshctl.cfg.role)
+
+# 无线回程能力提示：ath11k 机型的 802.11s 支持取决于具体芯片/固件。
+# AX1800(IPQ6018) 实测驱动报 "Driver does not support mesh mode"；
+# AX3600(IPQ807x) 社区有 802.11s 可用报告但本项目未实机验证，保守默认关闭。
+MESH_NOTE=""
+case "$(uci -q get meshctl.cfg.backhaul_enabled)" in
+    0) MESH_NOTE='<div class="msg err">注意：本机芯片的无线回程（802.11s mesh）当前为关闭状态，本机能当主路由提供 LAN/DHCP/WiFi，但其他节点<b>只能用网线接入</b>，不能无线加入。</div>' ;;
+esac
+
 html_header() {
     cat <<'EOF'
 Content-Type: text/html; charset=utf-8
@@ -26,39 +37,109 @@ Content-Type: text/html; charset=utf-8
 <!DOCTYPE html>
 <html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>meshctl 配网</title>
+<title>meshctl 首次引导</title>
 <style>
-body{font-family:system-ui,-apple-system,sans-serif;max-width:420px;margin:24px auto;padding:0 16px;color:#222}
-h1{font-size:19px;font-weight:600} p{font-size:14px;line-height:1.6;color:#555}
-label{display:block;font-size:13px;margin:14px 0 5px}
-input{width:100%;box-sizing:border-box;padding:10px;font-size:15px;border:1px solid #ccc;border-radius:6px}
-button{width:100%;padding:12px;margin-top:18px;font-size:16px;background:#0069d9;color:#fff;border:0;border-radius:6px}
+body{font-family:system-ui,-apple-system,sans-serif;max-width:440px;margin:24px auto;padding:0 16px;color:#222}
+h1{font-size:19px;font-weight:600;margin-bottom:4px}
+p{font-size:14px;line-height:1.6;color:#555}
+label{display:block;font-size:13px;margin:12px 0 4px;font-weight:600}
+input{width:100%;box-sizing:border-box;padding:9px;font-size:15px;border:1px solid #ccc;border-radius:6px}
+button{width:100%;padding:12px;margin-top:16px;font-size:16px;background:#0069d9;color:#fff;border:0;border-radius:6px}
+.btn2{background:#6c757d;margin-top:8px}
+.card{display:block;padding:16px;margin:12px 0;border:1px solid #d0d0d0;border-radius:8px;text-decoration:none;color:#222}
+.card:hover{border-color:#0069d9;background:#f5f9ff}
+.card b{font-size:15px} .card span{display:block;font-size:13px;color:#666;margin-top:5px}
+.rec{font-size:11px;background:#e6f7ea;color:#1a7f37;padding:2px 6px;border-radius:4px;margin-left:6px}
 .msg{padding:10px;border-radius:6px;font-size:14px;margin:12px 0}
 .ok{background:#e6f7ea;color:#1a7f37} .err{background:#fdeaea;color:#c02b2b}
 small{color:#888;font-size:12px}
+.row{display:flex;gap:10px}.row>div{flex:1}
 </style></head><body>
 EOF
 }
 
 html_footer() { echo '</body></html>'; }
 
-show_form() {
+show_home() {
+    html_header
+    cat <<EOF
+<h1>欢迎使用 meshctl</h1>
+<p>这是一台全新的路由器。请选择本机的角色，完成首次设置。</p>
+<a class="card" href="/cgi-bin/setup?action=create">
+  <b>① 创建 Mesh 网络</b>
+  <span>把本机设为主路由，自定义 LAN 地址、DHCP 范围和 WiFi 名称。其他节点将加入本机。</span>
+  $([ "$ROLE" = "cap" ] && echo '<span class="rec">按机型推荐</span>')
+</a>
+<a class="card" href="/cgi-bin/setup?action=join">
+  <b>② 加入已有 Mesh 网络</b>
+  <span>本机作为子节点，填入主路由的 WiFi 名称和密码，自动获取配置并建立无线回程。</span>
+  $([ "$ROLE" = "re" ] && echo '<span class="rec">按机型推荐</span>')
+</a>
+<p><small>选错也没关系：完成前可返回重新选择。本机当前按机型推断的角色是 <b>$ROLE</b>。</small></p>
+EOF
+    html_footer
+}
+
+show_create_form() {
+    html_header
+    local lan_ip=$(uci -q get meshctl.cfg.setup_lan_ip)
+    [ -n "$lan_ip" ] || lan_ip=$(uci -q get network.lan.ipaddr)
+    [ -n "$lan_ip" ] || lan_ip="192.168.1.1"
+    local dhstart=$(uci -q get meshctl.cfg.setup_dhcp_start)
+    [ -n "$dhstart" ] || dhstart=$(uci -q get dhcp.lan.start)
+    [ -n "$dhstart" ] || dhstart="100"
+    local dhlimit=$(uci -q get meshctl.cfg.setup_dhcp_limit)
+    [ -n "$dhlimit" ] || dhlimit=$(uci -q get dhcp.lan.limit)
+    [ -n "$dhlimit" ] || dhlimit="150"
+    local ssid2=$(uci -q get meshctl.cfg.setup_ssid_2g)
+    [ -n "$ssid2" ] || ssid2=$(uci -q get wireless.default_radio2.ssid)
+    [ -n "$ssid2" ] || ssid2="OWRT-2.4G"
+    cat <<EOF
+<h1>创建 Mesh 网络</h1>
+<p>本机将作为<b>主路由</b>。请设置 LAN 地址和 WiFi，其他节点会加入这个网络。</p>
+$MESH_NOTE
+<form method="post" action="/cgi-bin/setup">
+<input type="hidden" name="action" value="create">
+<label>LAN 地址（管理页地址）</label>
+<input name="lan_ip" value="$lan_ip" required placeholder="192.168.1.1">
+<div class="row">
+  <div><label>DHCP 起始</label><input name="dhcp_start" value="$dhstart" required></div>
+  <div><label>DHCP 数量</label><input name="dhcp_limit" value="$dhlimit" required></div>
+</div>
+<label>2.4G WiFi 名称</label>
+<input name="ssid_2g" value="$ssid2" required>
+<label>2.4G WiFi 密码</label>
+<input name="key_2g" type="password" required minlength="8" placeholder="至少 8 位">
+<label>5G WiFi 名称</label>
+<input name="ssid_5g" value="OWRT-5G" required>
+<label>5G WiFi 密码</label>
+<input name="key_5g" type="password" required minlength="8" placeholder="至少 8 位">
+<button type="submit">完成设置并创建网络</button>
+</form>
+<p><small>设置完成后本机管理地址变为上方 LAN 地址，手机请重新连接新 WiFi。
+mesh 回程密钥自动生成，无需填写。</small></p>
+<p><a href="/cgi-bin/setup">← 返回上一步</a></p>
+EOF
+    html_footer
+}
+
+show_join_form() {
     html_header
     local ssid=$(uci -q get meshctl.cfg.setup_last_ssid)
     cat <<EOF
-<h1>加入无线 Mesh 网络</h1>
-<p>本设备是全新节点。请填入<b>主路由（BE10000）的 2.4G WiFi 名称和密码</b>，
-本设备会先像普通手机一样连上它，自动获取配置并建立无线回程。</p>
+<h1>加入 Mesh 网络</h1>
+<p>请填入<b>主路由的 2.4G WiFi 名称和密码</b>。本机会先像手机一样连上它，
+自动获取 mesh 配置并建立无线回程。</p>
 <form method="post" action="/cgi-bin/setup">
 <input type="hidden" name="action" value="join">
-<label>WiFi 名称（SSID）</label>
-<input name="ssid" value="$ssid" required placeholder="例如 OWRT-Xiaomi-2.4G">
+<label>主路由 2.4G WiFi 名称</label>
+<input name="ssid" value="$ssid" required placeholder="例如 OWRT-2.4G">
 <label>WiFi 密码</label>
 <input name="key" type="password" required placeholder="主路由 2.4G 的密码">
 <button type="submit">加入网络</button>
 </form>
-<p><small>提示：主路由 2.4G 的 SSID/密码若没改过，可在 BE10000 的 LuCI「网络 → 无线」里查看。
-配网成功后本窗口会自动关闭，之后无需再操作。</small></p>
+<p><small>主路由的 WiFi 名称/密码即你在主路由引导页里设置的值（若没改过，可在主路由 LuCI「网络 → 无线」查看）。</small></p>
+<p><a href="/cgi-bin/setup">← 返回上一步</a></p>
 EOF
     html_footer
 }
@@ -66,51 +147,150 @@ EOF
 show_status() {
     html_header
     cat <<EOF
-<h1>正在加入网络…</h1>
-<div class="msg ok">已提交 WiFi 凭据，设备正在连接主路由并自动获取 mesh 配置。</div>
-<p>这通常需要 10~30 秒。<b>请勿断电</b>。完成后本设备会加入 Mesh，
-你可以关闭此页面；若 60 秒后仍是全向红灯，请重新打开 192.168.5.1 重试。</p>
+<h1>正在应用设置…</h1>
+<div class="msg ok">配置已提交，设备正在应用并重启相关服务。</div>
+<p>这通常需要 20~40 秒。<b>请勿断电</b>。完成后：
+主路由用新的 LAN 地址和 WiFi 名称访问；子节点会自动加入 Mesh。</p>
 <p><small><a href="/cgi-bin/setup?action=status">点此刷新状态</a></small></p>
 EOF
     html_footer
 }
 
-# 读 POST body（uhttpd 通过 REQUEST_METHOD/QUERY_STRING 提供；POST body 在 stdin）
+# ---- 通用工具 ----
 read_post() {
     local len=${CONTENT_LENGTH:-0}
     [ "$len" -gt 0 ] 2>/dev/null || return 1
     dd bs=1 count="$len" 2>/dev/null
 }
 
-# busybox printf 不支持 \xHH，改用 awk strtonum 逐字节解码
 urldecode() {
     printf '%s' "$1" | awk '{
-        s=$0
-        gsub(/\+/," ",s)
-        out=""; n=length(s)
+        s=$0; gsub(/\+/," ",s); out=""; n=length(s)
         for(i=1;i<=n;i++){
             c=substr(s,i,1)
-            if(c=="%" && i+2<=n){
-                h=substr(s,i+1,2)
-                if(h ~ /^[0-9A-Fa-f][0-9A-Fa-f]$/){
-                    out=out sprintf("%c", strtonum("0x" h)); i+=2; continue
-                }
-            }
+            if(c=="%" && i+2<=n){ h=substr(s,i+1,2)
+                if(h ~ /^[0-9A-Fa-f][0-9A-Fa-f]$/){ out=out sprintf("%c", strtonum("0x" h)); i+=2; continue } }
             out=out c
         }
         printf "%s", out
     }'
 }
 
-# 让 setup_sta 连上主路由
+get_field() {
+    local q="$1" name="$2" pair
+    local IFS='&'
+    for pair in $q; do
+        case "$pair" in "$name"=*) printf '%s' "${pair#*=}"; return 0 ;; esac
+    done
+    return 1
+}
+
+# 校验 IPv4 合法性（四段 0-255）
+valid_ip() {
+    local ip="$1" o
+    local IFS='.'
+    set -- $ip
+    [ "$#" = 4 ] || return 1
+    for o in "$@"; do
+        case "$o" in ''|*[!0-9]*) return 1 ;; esac
+        [ "$o" -le 255 ] 2>/dev/null || return 1
+    done
+    return 0
+}
+
+# ---- 创建主路由 ----
+create_network() {
+    local lan_ip="$1" dhstart="$2" dhlimit="$3" ssid2="$4" key2="$5" ssid5="$6" key5="$7"
+
+    valid_ip "$lan_ip" || { log "invalid lan_ip: $lan_ip"; return 1; }
+    case "$dhstart" in ''|*[!0-9]*) return 1 ;; esac
+    case "$dhlimit" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$ssid2" ] && [ -n "$key2" ] || return 1
+    [ -n "$ssid5" ] && [ -n "$key5" ] || return 1
+
+    # 关键：把本机从 RE 切成 CAP。默认 RE 的 cap_ip=192.168.1.1 会让
+    # resolve_role 仍判为 re，所以必须同时清掉 cap_ip 并关掉 auto_role。
+    uci -q set meshctl.cfg.role='cap'
+    uci -q set meshctl.cfg.auto_role='0'
+    uci -q delete meshctl.cfg.cap_ip
+
+    # 记住用户输入，便于失败重试
+    uci -q set meshctl.cfg.setup_lan_ip="$lan_ip"
+    uci -q set meshctl.cfg.setup_dhcp_start="$dhstart"
+    uci -q set meshctl.cfg.setup_dhcp_limit="$dhlimit"
+    uci -q set meshctl.cfg.setup_ssid_2g="$ssid2"
+    uci commit meshctl
+
+    # LAN 静态地址 + 掩码
+    uci -q set network.lan.proto='static'
+    uci -q set network.lan.ipaddr="$lan_ip"
+    uci -q set network.lan.netmask='255.255.255.0'
+    uci -q set network.lan.force_link='1'
+    uci commit network
+
+    # DHCP 池：从输入的起始地址推出网关/DNS 为本机 LAN IP
+    uci -q set dhcp.lan.ignore='0'
+    uci -q set dhcp.lan.start="$dhstart"
+    uci -q set dhcp.lan.limit="$dhlimit"
+    uci -q set dhcp.lan.leasetime='12h'
+    uci commit dhcp
+
+    # WiFi：按 band 逐个改 default_radioX 的 SSID/密码，不碰 mesh 接口
+    local r band sec
+    for r in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-device$/\1/p"); do
+        band=$(uci -q get wireless.$r.band)
+        sec="default_$r"
+        [ -n "$(uci -q get wireless.$sec)" ] || continue
+        case "$band" in
+            2g)
+                uci -q set wireless.$sec.ssid="$ssid2"
+                uci -q set wireless.$sec.key="$key2"
+                uci -q set wireless.$sec.encryption='psk2+ccmp'
+                uci -q set wireless.$sec.disabled='0'
+                ;;
+            5g)
+                uci -q set wireless.$sec.ssid="$ssid5"
+                uci -q set wireless.$sec.key="$key5"
+                uci -q set wireless.$sec.encryption='psk2+ccmp'
+                uci -q set wireless.$sec.disabled='0'
+                ;;
+        esac
+    done
+    uci commit wireless
+
+    # mesh 密钥：全新 CAP 由 defaults 已随机生成；这里再兜底确保非空
+    meshctl_backhaul_key >/dev/null 2>&1
+
+    # 后台应用网络 + 切换服务角色 + 通知 setupd 收尾（延迟让 CGI 先返回页面）
+    (
+        sleep 2
+        /etc/init.d/network reload >/dev/null 2>&1
+        wifi reload >/dev/null 2>&1
+        /etc/init.d/dnsmasq reload >/dev/null 2>&1
+        # 角色已从 re 切到 cap：停掉 RE 专属服务，启动 CAP 的 server
+        /etc/init.d/meshctl-agent stop >/dev/null 2>&1
+        /etc/init.d/meshctl-agent disable >/dev/null 2>&1
+        /etc/init.d/meshctl-uplinkd stop >/dev/null 2>&1
+        /etc/init.d/meshctl-roam stop >/dev/null 2>&1
+        /etc/init.d/mosquitto enable >/dev/null 2>&1
+        /etc/init.d/mosquitto start >/dev/null 2>&1
+        /etc/init.d/meshctl-server enable >/dev/null 2>&1
+        /etc/init.d/meshctl-server restart >/dev/null 2>&1
+        meshctl_mark_configured
+        echo "done at $(date +%H:%M:%S) role=cap lan=$lan_ip" > "$SETUP_STATE"
+        log "create success: lan=$lan_ip dhcp=$dhstart+$dhlimit, services switched to CAP"
+    ) >/dev/null 2>&1 &
+    return 0
+}
+
+# ---- 加入子节点（沿用原逻辑）----
 join_network() {
     local ssid="$1" key="$2"
     [ -n "$ssid" ] || { log "empty ssid"; return 1; }
-
     uci -q set meshctl.cfg.setup_last_ssid="$ssid"
     uci commit meshctl
 
-    local radio
+    local radio r
     for r in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-device$/\1/p"); do
         [ "$(uci -q get wireless.$r.band)" = "2g" ] && { radio="$r"; break; }
     done
@@ -133,22 +313,15 @@ join_network() {
     ifup setup_sta >/dev/null 2>&1
     wifi reload "$radio" >/dev/null 2>&1
 
-    # 后台等待：station 拿到 IP + mesh 与 CAP 真正建链后，通知 setupd 收尾。
-    # 注意：不能用 wireless.mesh_bh.key 非空作为判据——ensure_mesh_iface 会在
-    # 本地先写一个随机 key，那个字段从一开始就是非空的，会误判成功。
-    # 唯一可靠的成功信号是 mesh peer link ESTAB（iw station dump 有对端）。
+    # 成功判据：mesh 与 CAP 真正建立 peer（不能用 key 非空，本地随机值会造成误判）
     (
         for i in $(seq 1 90); do
             sleep 1
-            # 条件1：station 已拿到 IP（说明连上了 CAP 的 WiFi）
             local sta_ip=$(ifstatus setup_sta 2>/dev/null | sed -n 's/.*"address": "\([^"]*\)".*/\1/p' | head -1)
             [ -z "$sta_ip" ] && continue
-            # 条件2：mesh 接口与 CAP 建立了 peer（agent 已领到 CAP 的密钥）
             local meshif mpeers=0
             meshif=$(iw dev 2>/dev/null | awk '/Interface/{n=$2} /type mesh point/{print n;exit}')
-            if [ -n "$meshif" ]; then
-                mpeers=$(iw dev "$meshif" station dump 2>/dev/null | grep -c '^Station ')
-            fi
+            [ -n "$meshif" ] && mpeers=$(iw dev "$meshif" station dump 2>/dev/null | grep -c '^Station ')
             [ "$mpeers" -gt 0 ] 2>/dev/null || continue
             echo "done at $(date +%H:%M:%S) sta_ip=$sta_ip mesh=$meshif peers=$mpeers" > "$SETUP_STATE"
             log "join success: sta_ip=$sta_ip mesh=$meshif peers=$mpeers"
@@ -157,53 +330,60 @@ join_network() {
         echo "failed at $(date +%H:%M:%S)" > "$SETUP_STATE"
         log "join timeout: station or mesh peer never came up"
     ) >/dev/null 2>&1 &
-
     return 0
 }
 
-# 从 urlencoded 串里取某个字段的值（按 & 切分，避免贪婪匹配吃掉后续 =）
-get_field() {
-    local q="$1" name="$2" pair
-    local IFS='&'
-    for pair in $q; do
-        case "$pair" in
-            "$name"=*) printf '%s' "${pair#*=}"; return 0 ;;
-        esac
-    done
-    return 1
-}
-
 # ---- 路由 ----
-action="view"
-method=${REQUEST_METHOD:-GET}
-if [ "$method" = "POST" ]; then
+action="home"
+if [ "${REQUEST_METHOD:-GET}" = "POST" ]; then
     body=$(read_post)
     action=$(get_field "$body" action)
     ssid=$(urldecode "$(get_field "$body" ssid)")
     key=$(urldecode "$(get_field "$body" key)")
+    lan_ip=$(urldecode "$(get_field "$body" lan_ip)")
+    dhcp_start=$(get_field "$body" dhcp_start)
+    dhcp_limit=$(get_field "$body" dhcp_limit)
+    ssid2=$(urldecode "$(get_field "$body" ssid_2g)")
+    key2=$(urldecode "$(get_field "$body" key_2g)")
+    ssid5=$(urldecode "$(get_field "$body" ssid_5g)")
+    key5=$(urldecode "$(get_field "$body" key_5g)")
 else
     action=$(get_field "${QUERY_STRING:-}" action)
+    [ -n "$action" ] || action="home"
 fi
 
 case "$action" in
+    create)
+        if create_network "$lan_ip" "$dhcp_start" "$dhcp_limit" "$ssid2" "$key2" "$ssid5" "$key5"; then show_status; else
+            html_header
+            echo '<h1>提交失败</h1><div class="msg err">LAN 地址或参数不合法（IP 需为 x.x.x.x，DHCP 起始/数量需为数字，WiFi 名称密码不能空）。</div>'
+            echo '<p><a href="/cgi-bin/setup?action=create">← 返回重试</a></p>'
+            html_footer
+        fi
+        ;;
     join)
         if join_network "$ssid" "$key"; then show_status; else
             html_header
             echo '<h1>提交失败</h1><div class="msg err">WiFi 名称不能为空，或本机无 2.4G 射频。</div>'
-            echo '<p><a href="/cgi-bin/setup">返回重试</a></p>'
+            echo '<p><a href="/cgi-bin/setup?action=join">← 返回重试</a></p>'
             html_footer
         fi
         ;;
     status)
         if [ -f "$SETUP_STATE" ] && grep -q '^done' "$SETUP_STATE"; then
             html_header
-            echo '<h1>配网成功</h1><div class="msg ok">已加入 Mesh 网络，本窗口可关闭。</div>'
+            echo '<h1>设置完成</h1><div class="msg ok">设备已完成首次设置，可关闭本窗口。</div>'
+            html_footer
+        elif [ -f "$SETUP_STATE" ] && grep -q '^failed' "$SETUP_STATE"; then
+            html_header
+            echo '<h1>未能完成</h1><div class="msg err">连接超时，请返回重试并确认主路由 WiFi 信息正确。</div>'
+            echo '<p><a href="/cgi-bin/setup">← 返回首页</a></p>'
             html_footer
         else
             show_status
         fi
         ;;
-    *)
-        show_form
+    home|*)
+        show_home
         ;;
 esac

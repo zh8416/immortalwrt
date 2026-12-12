@@ -46,10 +46,10 @@ DNSMASQ_CFG="/var/run/meshctl-setup-dnsmasq.conf"
 
 log() { logger -t "$LOG_TAG" "$*"; echo "$(date +%H:%M:%S) $*" >> "/tmp/$LOG_TAG.log"; }
 
-# 只在 RE 且未配网时运行；CAP 永远是已配置状态，不进配网
+# 首次引导对 cap/re 都开放（三台机型都能当主路由）：
+#   role=cap -> 向导选「创建网络」；role=re -> 向导选「加入网络」
+# 只有 configured=1 才永久关闭窗口。
 should_run() {
-    local role=$(meshctl_resolve_role 2>/dev/null)
-    [ "$role" = "re" ] || return 1
     [ "$(meshctl_get setup_enabled)" = "1" ] || return 1
     meshctl_is_configured && return 1
     return 0
@@ -186,18 +186,29 @@ setup_cleanup() {
     uci -q delete network.$SETUP_STA_NET
     uci -q delete network.$SETUP_INTERFACE
     uci commit network
-    [ -n "$radio" ] && wifi reload "$radio" >/dev/null 2>&1
 
-    # br-lan 恢复为 DHCP 客户端（RE 的标准状态）
-    uci -q set network.lan.proto='dhcp'
-    uci -q delete network.lan.ipaddr
-    uci -q delete network.lan.netmask
-    uci commit network
+    local role=$(meshctl_resolve_role 2>/dev/null)
+    if [ "$role" = "cap" ]; then
+        # 主路由：create 向导已写入 static LAN + DHCP server，这里不覆盖；
+        # 只需确保 mesh 以 cap 方式建好（network=lan, enabled）。
+        meshctl_ensure_mesh_iface "cap"
+        meshctl_log "setup cleanup: role=cap, keep static LAN + DHCP server"
+    else
+        # 子节点：恢复 DHCP 客户端 + 关本机 DHCP server（防和 CAP 抢答）
+        uci -q set network.lan.proto='dhcp'
+        uci -q delete network.lan.ipaddr
+        uci -q delete network.lan.netmask
+        uci -q set dhcp.lan.ignore='1'
+        uci commit network
+        uci commit dhcp
+        meshctl_ensure_mesh_iface "re"
+    fi
+    [ -n "$radio" ] && wifi reload "$radio" >/dev/null 2>&1
     ifup lan >/dev/null 2>&1
 
     meshctl_mark_configured
     rm -f "$SETUP_STATE"
-    log "configured=1, setup window permanently closed"
+    log "configured=1, role=$role, setup window permanently closed"
 }
 
 # ---- 主循环 ----
