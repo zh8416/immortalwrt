@@ -1,0 +1,209 @@
+#!/bin/sh
+# meshctl-setup-cgi - 配网页面后端（由独立 uhttpd 以 CGI 方式调用）
+#
+# GET  /cgi-bin/setup            -> 返回配网页面 HTML
+# POST /cgi-bin/setup (action=join&ssid=&key=) -> 配置 station 连接主路由
+#
+# 配网流程：
+#   1. 用户填入主路由 2.4G 的 SSID/密码
+#   2. 本脚本把 setup_sta 设为 sta 模式并写入凭据、ifup
+#   3. station 连上 CAP -> 通过 DHCP 拿到 IP -> agent 的 MQTT 流程自动领 mesh 密钥
+#   4. 检测到 wireless.mesh_bh.key 已与 CAP 同步（非空且非本地随机值）后，
+#      写 /var/run/meshctl/setup.state = done，由 setupd 收尾清理
+# 说明：本 CGI 不直接做密钥协商，只负责「让 station 连上 + 等待 agent 领密钥」。
+
+. /lib/functions.sh 2>/dev/null
+. /usr/share/meshctl/meshctl-common.sh 2>/dev/null
+
+SETUP_STATE=/var/run/meshctl/setup.state
+LOG_TAG="meshctl-setupd"
+log() { logger -t "$LOG_TAG" "cgi: $*"; }
+
+html_header() {
+    cat <<'EOF'
+Content-Type: text/html; charset=utf-8
+
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>meshctl 配网</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;max-width:420px;margin:24px auto;padding:0 16px;color:#222}
+h1{font-size:19px;font-weight:600} p{font-size:14px;line-height:1.6;color:#555}
+label{display:block;font-size:13px;margin:14px 0 5px}
+input{width:100%;box-sizing:border-box;padding:10px;font-size:15px;border:1px solid #ccc;border-radius:6px}
+button{width:100%;padding:12px;margin-top:18px;font-size:16px;background:#0069d9;color:#fff;border:0;border-radius:6px}
+.msg{padding:10px;border-radius:6px;font-size:14px;margin:12px 0}
+.ok{background:#e6f7ea;color:#1a7f37} .err{background:#fdeaea;color:#c02b2b}
+small{color:#888;font-size:12px}
+</style></head><body>
+EOF
+}
+
+html_footer() { echo '</body></html>'; }
+
+show_form() {
+    html_header
+    local ssid=$(uci -q get meshctl.cfg.setup_last_ssid)
+    cat <<EOF
+<h1>加入无线 Mesh 网络</h1>
+<p>本设备是全新节点。请填入<b>主路由（BE10000）的 2.4G WiFi 名称和密码</b>，
+本设备会先像普通手机一样连上它，自动获取配置并建立无线回程。</p>
+<form method="post" action="/cgi-bin/setup">
+<input type="hidden" name="action" value="join">
+<label>WiFi 名称（SSID）</label>
+<input name="ssid" value="$ssid" required placeholder="例如 OWRT-Xiaomi-2.4G">
+<label>WiFi 密码</label>
+<input name="key" type="password" required placeholder="主路由 2.4G 的密码">
+<button type="submit">加入网络</button>
+</form>
+<p><small>提示：主路由 2.4G 的 SSID/密码若没改过，可在 BE10000 的 LuCI「网络 → 无线」里查看。
+配网成功后本窗口会自动关闭，之后无需再操作。</small></p>
+EOF
+    html_footer
+}
+
+show_status() {
+    html_header
+    cat <<EOF
+<h1>正在加入网络…</h1>
+<div class="msg ok">已提交 WiFi 凭据，设备正在连接主路由并自动获取 mesh 配置。</div>
+<p>这通常需要 10~30 秒。<b>请勿断电</b>。完成后本设备会加入 Mesh，
+你可以关闭此页面；若 60 秒后仍是全向红灯，请重新打开 192.168.5.1 重试。</p>
+<p><small><a href="/cgi-bin/setup?action=status">点此刷新状态</a></small></p>
+EOF
+    html_footer
+}
+
+# 读 POST body（uhttpd 通过 REQUEST_METHOD/QUERY_STRING 提供；POST body 在 stdin）
+read_post() {
+    local len=${CONTENT_LENGTH:-0}
+    [ "$len" -gt 0 ] 2>/dev/null || return 1
+    dd bs=1 count="$len" 2>/dev/null
+}
+
+# busybox printf 不支持 \xHH，改用 awk strtonum 逐字节解码
+urldecode() {
+    printf '%s' "$1" | awk '{
+        s=$0
+        gsub(/\+/," ",s)
+        out=""; n=length(s)
+        for(i=1;i<=n;i++){
+            c=substr(s,i,1)
+            if(c=="%" && i+2<=n){
+                h=substr(s,i+1,2)
+                if(h ~ /^[0-9A-Fa-f][0-9A-Fa-f]$/){
+                    out=out sprintf("%c", strtonum("0x" h)); i+=2; continue
+                }
+            }
+            out=out c
+        }
+        printf "%s", out
+    }'
+}
+
+# 让 setup_sta 连上主路由
+join_network() {
+    local ssid="$1" key="$2"
+    [ -n "$ssid" ] || { log "empty ssid"; return 1; }
+
+    uci -q set meshctl.cfg.setup_last_ssid="$ssid"
+    uci commit meshctl
+
+    local radio
+    for r in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-device$/\1/p"); do
+        [ "$(uci -q get wireless.$r.band)" = "2g" ] && { radio="$r"; break; }
+    done
+    [ -z "$radio" ] && { log "no 2g radio"; return 1; }
+
+    uci -q set wireless.setup_sta.device="$radio"
+    uci -q set wireless.setup_sta.mode='sta'
+    uci -q set wireless.setup_sta.network='setup_sta'
+    uci -q set wireless.setup_sta.ssid="$ssid"
+    if [ -n "$key" ]; then
+        uci -q set wireless.setup_sta.key="$key"
+        uci -q set wireless.setup_sta.encryption='psk2+ccmp'
+    else
+        uci -q delete wireless.setup_sta.key
+        uci -q set wireless.setup_sta.encryption='none'
+    fi
+    uci -q set wireless.setup_sta.disabled='0'
+    uci commit wireless
+
+    ifup setup_sta >/dev/null 2>&1
+    wifi reload "$radio" >/dev/null 2>&1
+
+    # 后台等待：station 拿到 IP + mesh 与 CAP 真正建链后，通知 setupd 收尾。
+    # 注意：不能用 wireless.mesh_bh.key 非空作为判据——ensure_mesh_iface 会在
+    # 本地先写一个随机 key，那个字段从一开始就是非空的，会误判成功。
+    # 唯一可靠的成功信号是 mesh peer link ESTAB（iw station dump 有对端）。
+    (
+        for i in $(seq 1 90); do
+            sleep 1
+            # 条件1：station 已拿到 IP（说明连上了 CAP 的 WiFi）
+            local sta_ip=$(ifstatus setup_sta 2>/dev/null | sed -n 's/.*"address": "\([^"]*\)".*/\1/p' | head -1)
+            [ -z "$sta_ip" ] && continue
+            # 条件2：mesh 接口与 CAP 建立了 peer（agent 已领到 CAP 的密钥）
+            local meshif mpeers=0
+            meshif=$(iw dev 2>/dev/null | awk '/Interface/{n=$2} /type mesh point/{print n;exit}')
+            if [ -n "$meshif" ]; then
+                mpeers=$(iw dev "$meshif" station dump 2>/dev/null | grep -c '^Station ')
+            fi
+            [ "$mpeers" -gt 0 ] 2>/dev/null || continue
+            echo "done at $(date +%H:%M:%S) sta_ip=$sta_ip mesh=$meshif peers=$mpeers" > "$SETUP_STATE"
+            log "join success: sta_ip=$sta_ip mesh=$meshif peers=$mpeers"
+            exit 0
+        done
+        echo "failed at $(date +%H:%M:%S)" > "$SETUP_STATE"
+        log "join timeout: station or mesh peer never came up"
+    ) >/dev/null 2>&1 &
+
+    return 0
+}
+
+# 从 urlencoded 串里取某个字段的值（按 & 切分，避免贪婪匹配吃掉后续 =）
+get_field() {
+    local q="$1" name="$2" pair
+    local IFS='&'
+    for pair in $q; do
+        case "$pair" in
+            "$name"=*) printf '%s' "${pair#*=}"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# ---- 路由 ----
+action="view"
+method=${REQUEST_METHOD:-GET}
+if [ "$method" = "POST" ]; then
+    body=$(read_post)
+    action=$(get_field "$body" action)
+    ssid=$(urldecode "$(get_field "$body" ssid)")
+    key=$(urldecode "$(get_field "$body" key)")
+else
+    action=$(get_field "${QUERY_STRING:-}" action)
+fi
+
+case "$action" in
+    join)
+        if join_network "$ssid" "$key"; then show_status; else
+            html_header
+            echo '<h1>提交失败</h1><div class="msg err">WiFi 名称不能为空，或本机无 2.4G 射频。</div>'
+            echo '<p><a href="/cgi-bin/setup">返回重试</a></p>'
+            html_footer
+        fi
+        ;;
+    status)
+        if [ -f "$SETUP_STATE" ] && grep -q '^done' "$SETUP_STATE"; then
+            html_header
+            echo '<h1>配网成功</h1><div class="msg ok">已加入 Mesh 网络，本窗口可关闭。</div>'
+            html_footer
+        else
+            show_status
+        fi
+        ;;
+    *)
+        show_form
+        ;;
+esac

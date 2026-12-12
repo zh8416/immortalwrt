@@ -52,10 +52,16 @@ define Package/meshctl/install
 	$(INSTALL_BIN) ./files/loopdetect $(1)/usr/sbin/meshctl-loopdetect
 	$(INSTALL_BIN) ./files/meshctl-uplinkd $(1)/usr/sbin/meshctl-uplinkd
 	$(INSTALL_BIN) ./files/meshctl-status $(1)/usr/sbin/meshctl-status
+	$(INSTALL_BIN) ./files/meshctl-setupd $(1)/usr/sbin/meshctl-setupd
+	$(INSTALL_BIN) ./files/meshctl-setup-cgi $(1)/usr/sbin/meshctl-setup-cgi
 
 	$(INSTALL_DIR) $(1)/usr/share/meshctl
 	$(INSTALL_DATA) ./files/meshctl-common.sh $(1)/usr/share/meshctl/meshctl-common.sh
 	$(INSTALL_DATA) ./files/roam.conf $(1)/usr/share/meshctl/roam.conf
+
+	$(INSTALL_DIR) $(1)/www/meshctl-setup/cgi-bin
+	$(INSTALL_DATA) ./files/meshctl-setup-index.html $(1)/www/meshctl-setup/index.html
+	$(INSTALL_BIN) ./files/meshctl-setup-cgi $(1)/www/meshctl-setup/cgi-bin/setup
 
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/meshctl.config $(1)/etc/config/meshctl
@@ -65,6 +71,7 @@ define Package/meshctl/install
 	$(INSTALL_BIN) ./files/meshctl-agent.init $(1)/etc/init.d/meshctl-agent
 	$(INSTALL_BIN) ./files/meshctl-roam.init $(1)/etc/init.d/meshctl-roam
 	$(INSTALL_BIN) ./files/meshctl-uplinkd.init $(1)/etc/init.d/meshctl-uplinkd
+	$(INSTALL_BIN) ./files/meshctl-setupd.init $(1)/etc/init.d/meshctl-setupd
 
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/meshctl-defaults $(1)/etc/uci-defaults/99-meshctl-defaults

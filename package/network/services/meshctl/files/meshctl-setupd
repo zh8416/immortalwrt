@@ -1,0 +1,232 @@
+#!/bin/sh
+# meshctl-setupd - 全新设备的纯无线配网守护（802.11s mesh 引导）
+#
+# ============================================================================
+# 为什么需要它（引导死锁，2026-12-13 设计）
+# ============================================================================
+# mesh 用 SAE 预共享密钥，密钥由 CAP 首启随机生成、经 MQTT over IP 下发；
+# 但 RE 要拿到 IP 才能连 MQTT，纯无线时唯一的 IP 通路就是 mesh 本身 —— 死锁。
+# 用网线引导能解开（网线直接给 IP），但设备放到远处后首次部署仍需跑一趟插线。
+#
+# 本守护用「普通 WiFi station」作为带外引导通道：
+#   new device 开一个开放配网 AP(OWRT-Setup-XXXX) + 本地页面
+#   用户在页面填入主路由 2.4G 的 SSID/密码
+#   RE 作为 station 连上 CAP -> 拿到 IP -> MQTT 领 mesh 密钥 -> 建 mesh
+#   成功后移除配网 AP/station，标记 configured=1，永久关闭配网窗口。
+# station 不需要 mesh 密钥，从这里切入解开死锁。小米/TP 原厂配网同理。
+#
+# ============================================================================
+# 网络布局（全部走 netifd 原生机制，不手写 wpa_supplicant）
+# ============================================================================
+#   2.4G radio(radio0) 上临时挂两个 SSID：
+#     setup_ap  : 开放 AP，网络 br-setup = 192.168.5.1/24 + dnsmasq DHCP
+#     setup_sta : station，连主路由 WiFi，网络 setup_wan(dhcp) -> 通往 CAP
+#   配网页面由独立 uhttpd(192.168.5.1:80) + CGI 提供
+#   成功后：停临时服务、删临时配置、恢复 br-lan 为 DHCP
+#
+# 注意：ath11k/ath12k 的 valid interface combinations 为
+#   total<=16, #channels<=1 —— 同 radio 上 AP+STA 共存需同信道，2.4G 满足。
+
+. /lib/functions.sh 2>/dev/null
+. /usr/share/meshctl/meshctl-common.sh 2>/dev/null
+
+STATE_DIR=/var/run/meshctl
+SETUP_STATE="$STATE_DIR/setup.state"
+LOG_TAG="meshctl-setupd"
+
+SETUP_IP="192.168.5.1"
+SETUP_NET="192.168.5.0/24"
+SETUP_INTERFACE="setup"
+SETUP_AP_NET="br-setup"
+SETUP_STA_NET="setup_sta"
+# 用 8080 避开系统默认 uhttpd 占用的 80 端口
+CGI_PORT="8080"
+UHTTPD_CFG="/var/run/meshctl-uhttpd.conf"
+DNSMASQ_CFG="/var/run/meshctl-setup-dnsmasq.conf"
+
+log() { logger -t "$LOG_TAG" "$*"; echo "$(date +%H:%M:%S) $*" >> "/tmp/$LOG_TAG.log"; }
+
+# 只在 RE 且未配网时运行；CAP 永远是已配置状态，不进配网
+should_run() {
+    local role=$(meshctl_resolve_role 2>/dev/null)
+    [ "$role" = "re" ] || return 1
+    [ "$(meshctl_get setup_enabled)" = "1" ] || return 1
+    meshctl_is_configured && return 1
+    return 0
+}
+
+# ---- 配网网络：独立桥 + dnsmasq + uhttpd ----
+setup_network_start() {
+    # 独立桥 br-setup，静态地址，与 br-lan 隔离
+    # 注意：必须用 set 创建【命名段】(network.setup)，不能用 uci add——
+    # add 生成匿名段(cfgXXXX)，后续按 network.setup 寻址会全部落空。
+    uci -q delete network.$SETUP_INTERFACE
+    uci -q set network.$SETUP_INTERFACE=interface
+    uci -q set network.$SETUP_INTERFACE.proto='static'
+    uci -q set network.$SETUP_INTERFACE.ipaddr="$SETUP_IP"
+    uci -q set network.$SETUP_INTERFACE.netmask='255.255.255.0'
+    uci -q set network.$SETUP_INTERFACE.type='bridge'
+    uci -q set network.$SETUP_INTERFACE.force_link='1'
+    uci commit network
+
+    ifup "$SETUP_INTERFACE" >/dev/null 2>&1
+
+    # dnsmasq 独立实例：只监听 br-setup，发 192.168.5.50-150，自带 DNS 转发
+    mkdir -p /var/run/meshctl-setup-dnsmasq
+    cat > "$DNSMASQ_CFG" <<EOF
+interface=$SETUP_AP_NET
+listen-address=$SETUP_IP
+bind-interfaces
+dhcp-range=192.168.5.50,192.168.5.150,12h
+dhcp-option=3,$SETUP_IP
+dhcp-option=6,$SETUP_IP
+server=8.8.8.8
+server=114.114.114.114
+port=0
+conf-dir=/var/run/meshctl-setup-dnsmasq
+pid-file=/var/run/meshctl-setup-dnsmasq.pid
+EOF
+    dnsmasq -C "$DNSMASQ_CFG" >/dev/null 2>&1 && log "setup dnsmasq started on $SETUP_AP_NET"
+}
+
+# ---- 开放配网 AP + 临时 station ----
+setup_wifi_start() {
+    local radio=$(setup_2g_radio)
+    [ -n "$radio" ] || { log "no 2g radio, abort"; return 1; }
+
+    local ssid_prefix=$(meshctl_get setup_ssid_prefix)
+    [ -n "$ssid_prefix" ] || ssid_prefix="OWRT-Setup-"
+    local suffix=$(meshctl_node_id)
+    local ssid="${ssid_prefix}${suffix:-$(cat /sys/class/net/br-lan/address 2>/dev/null | tr -d : | cut -c7-12)}"
+
+    # 开放配网 AP（挂在 br-setup）
+    uci -q delete wireless.setup_ap
+    uci -q set wireless.setup_ap=wifi-iface
+    uci -q set wireless.setup_ap.device="$radio"
+    uci -q set wireless.setup_ap.mode='ap'
+    uci -q set wireless.setup_ap.network="$SETUP_INTERFACE"
+    uci -q set wireless.setup_ap.ssid="$ssid"
+    uci -q set wireless.setup_ap.encryption='none'
+    uci -q set wireless.setup_ap.disabled='0'
+
+    # 临时 station（等页面写入 SSID/密码后才启用）
+    uci -q delete wireless.setup_sta
+    uci -q set wireless.setup_sta=wifi-iface
+    uci -q set wireless.setup_sta.device="$radio"
+    uci -q set wireless.setup_sta.mode='sta'
+    uci -q set wireless.setup_sta.network="$SETUP_STA_NET"
+    uci -q set wireless.setup_sta.disabled='1'
+    uci commit wireless
+
+    # station 用的网络接口（dhcp 客户端），同样用命名段
+    uci -q delete network.$SETUP_STA_NET
+    uci -q set network.$SETUP_STA_NET=interface
+    uci -q set network.$SETUP_STA_NET.proto='dhcp'
+    uci commit network
+
+    wifi reload "$radio" >/dev/null 2>&1
+    log "setup AP '$ssid' started; waiting for credentials"
+}
+
+setup_2g_radio() {
+    local r
+    for r in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-device$/\1/p"); do
+        [ "$(uci -q get wireless.$r.band)" = "2g" ] && { echo "$r"; return 0; }
+    done
+    # 兜底：取第一个非 mesh radio
+    for r in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-device$/\1/p"); do
+        echo "$r"; return 0
+    done
+    return 1
+}
+
+# ---- 本地配网页面（独立 uhttpd + CGI）----
+setup_web_start() {
+    cat > "$UHTTPD_CFG" <<EOF
+cgi_prefix /cgi-bin
+script_timeout 60
+network_timeout 30
+home /www/meshctl-setup
+EOF
+    mkdir -p /www/meshctl-setup/cgi-bin
+    # -f 前台会被 init 当作长进程；这里让它后台跑，用 nohup 风格放后台
+    uhttpd -c "$UHTTPD_CFG" -p "$SETUP_IP:$CGI_PORT" >/dev/null 2>&1 &
+    echo $! > /var/run/uhttpd-meshctl-setup.pid
+    log "setup web started at http://$SETUP_IP:$CGI_PORT/"
+}
+
+# busybox 的 pkill 不支持 -f，且 ps 输出会按屏宽截断；沿用 /proc/*/cmdline 匹配
+kill_by_cmdline() {
+    local pattern="$1" p c
+    for p in /proc/[0-9]*; do
+        [ -r "$p/cmdline" ] || continue
+        c=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
+        case "$c" in
+            *"$pattern"*) kill "${p#/proc/}" >/dev/null 2>&1 ;;
+        esac
+    done
+}
+
+setup_web_stop() {
+    kill $(cat /var/run/uhttpd-meshctl-setup.pid 2>/dev/null) >/dev/null 2>&1
+    kill_by_cmdline "$UHTTPD_CFG"
+}
+
+# ---- 收尾：配网成功后清理临时配置 ----
+setup_cleanup() {
+    log "cleanup: removing setup AP/sta, stopping helper services"
+    setup_web_stop
+    kill $(cat /var/run/meshctl-setup-dnsmasq.pid 2>/dev/null) >/dev/null 2>&1
+    kill_by_cmdline "$DNSMASQ_CFG"
+
+    local radio=$(setup_2g_radio)
+    uci -q delete wireless.setup_ap
+    uci -q delete wireless.setup_sta
+    uci commit wireless
+    uci -q delete network.$SETUP_STA_NET
+    uci -q delete network.$SETUP_INTERFACE
+    uci commit network
+    [ -n "$radio" ] && wifi reload "$radio" >/dev/null 2>&1
+
+    # br-lan 恢复为 DHCP 客户端（RE 的标准状态）
+    uci -q set network.lan.proto='dhcp'
+    uci -q delete network.lan.ipaddr
+    uci -q delete network.lan.netmask
+    uci commit network
+    ifup lan >/dev/null 2>&1
+
+    meshctl_mark_configured
+    rm -f "$SETUP_STATE"
+    log "configured=1, setup window permanently closed"
+}
+
+# ---- 主循环 ----
+setupd_main() {
+    log "setupd start (configured=$(meshctl_get configured), setup_enabled=$(meshctl_get setup_enabled))"
+    local window=$(meshctl_get setup_window)
+    [ -n "$window" ] || window=600
+    local deadline=$(( $(date +%s) + window ))
+
+    setup_network_start
+    setup_wifi_start
+    setup_web_start
+
+    while true; do
+        # 配网完成信号由 CGI 写入 $SETUP_STATE: "done"
+        if [ -f "$SETUP_STATE" ] && grep -q '^done' "$SETUP_STATE" 2>/dev/null; then
+            setup_cleanup
+            return 0
+        fi
+        # 超时：关闭配网窗口，但保留 configured=0 以便下次能重试（如重启）
+        if [ $(date +%s) -ge "$deadline" ]; then
+            log "setup window expired (${window}s), stopping helpers"
+            setup_web_stop
+            kill $(cat /var/run/meshctl-setup-dnsmasq.pid 2>/dev/null) >/dev/null 2>&1
+            kill_by_cmdline "$DNSMASQ_CFG"
+            return 0
+        fi
+        sleep 2
+    done
+}
+
+setupd_main "$@"

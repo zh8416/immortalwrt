@@ -100,6 +100,21 @@ return view.extend({
 			                                 : mc.badge(_('未运行'), 'label warning') ];
 		}));
 
+		/* ---- 配网状态（新设备未配置时开放配网 AP） ---- */
+		var setup = d.setup || {};
+		var setupFacts = mc.kv([
+			[ _('已配网'), (s.configured != null)
+				? (s.configured ? mc.badge(_('是'), 'label success') : mc.badge(_('否'), 'label warning'))
+				: '—' ],
+			[ _('配网窗口'), setup.enabled ? mc.badge(_('已启用'), 'label') : mc.badge(_('已关闭'), 'label') ],
+			[ _('窗口状态'), setup.active ? mc.badge(_('正在开放'), 'label warning')
+			                            : mc.badge(_('未开放'), 'label') ],
+			[ _('配网 SSID'), setup.active ? mc.esc(setup.ssid || '—') : null ],
+			[ _('配网页面'), setup.active && setup.url
+				? '<a href="' + mc.esc(setup.url) + '" target="_blank">' + mc.esc(setup.url) + '</a>'
+				: null ]
+		]);
+
 		/* ---- 系统日志 ---- */
 		var sys = (d.syslog || []).slice().reverse();
 		var sysHtml = sys.length
@@ -120,7 +135,8 @@ return view.extend({
 		return mc.grid([
 				mc.card(_('本机'), selfFacts),
 				mc.card(_('链路要点'), facts),
-				mc.card(_('服务状态'), svcFacts)
+				mc.card(_('服务状态'), svcFacts),
+				mc.card(_('配网状态'), setupFacts)
 			])
 		     + logCard
 		     + '<h3 style="margin-top:18px">' + _('系统日志') + '</h3>' +

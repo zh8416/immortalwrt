@@ -51,6 +51,13 @@ CAP_IP=$(uci -q get meshctl.cfg.cap_ip)
 BH_SSID=$(uci -q get meshctl.cfg.bh_ssid)
 SETUP_ENABLED=$(uci -q get meshctl.cfg.setup_enabled)
 SETUP_WINDOW=$(uci -q get meshctl.cfg.setup_window)
+# 配网 AP 实时状态：setup_ap 接口存在且 up 表示配网窗口正在开放
+SETUP_ACTIVE=0
+SETUP_SSID=""
+if [ -n "$(uci -q get wireless.setup_ap)" ] && [ "$(uci -q get wireless.setup_ap.disabled)" != "1" ]; then
+    SETUP_ACTIVE=1
+    SETUP_SSID=$(uci -q get wireless.setup_ap.ssid)
+fi
 ROAM_ENABLED=$(uci -q get meshctl.cfg.roam_enabled)
 REJECT_RSSI=$(uci -q get meshctl.cfg.reject_rssi)
 KICK_RSSI=$(uci -q get meshctl.cfg.kick_rssi)
@@ -207,7 +214,10 @@ cat <<EOF
   },
   "setup": {
     "enabled": $(jbool "$SETUP_ENABLED"),
-    "window": $(jnum "$SETUP_WINDOW")
+    "window": $(jnum "$SETUP_WINDOW"),
+    "active": $(jbool "$SETUP_ACTIVE"),
+    "ssid": $(jstr "$SETUP_SSID"),
+    "url": $(jstr "$([ "$SETUP_ACTIVE" = 1 ] && echo 'http://192.168.5.1:8080/')")
   },
   "heartbeat_timeout": $(jnum "$HEARTBEAT"),
   "services": [$SERVICES],
