@@ -1,0 +1,95 @@
+#!/bin/sh
+# meshctl-uplinkd - 有线/无线回程互斥守护（802.11s mesh）
+#
+# ============================================================================
+# 为什么用 mesh 而不是 WDS 4addr（2026-12-12 实机结论）
+# ============================================================================
+# 在 BE7000/BE10000（ath12k, WiFi7）上，WDS 4addr 桥接不可用：
+#   - CAP 侧 `iw dev <ap>.staN station dump` 恒空，驱动不维护 peer 表
+#   - 上行帧能到（靠 802.11 头的 TA 被动识别），下行帧无法寻址
+#   - 表现：CAP 能学到 RE 的 MAC，RE 也能收到 CAP 的泛洪帧，
+#           但 ARP 解析失败 / ICMP 单向不通，fdb 会一直在两个端口间跳
+# 换 802.11s mesh 后两端 plink ESTAB，桥接实测 0% 丢包、RTT 1.5~2.9ms。
+#
+# ============================================================================
+# 互斥原理
+# ============================================================================
+# mesh 接口始终关联（plink ESTAB），只切换它是否挂在 br-lan 上：
+#   不在桥里 = 二层不转发 = 物理上不可能成环
+#   在桥里   = 立即可用（STP 必须关闭，否则端口要 30s 才 forwarding）
+#
+# mesh 的 uci 里【不设 network】，netifd 不会在 reload 时把它塞回桥，
+# 桥成员完全由本守护控制 —— 这是防止"wifi reload 后自动成环"的关键。
+#
+# ============================================================================
+# 踩过的坑（勿改）
+# ============================================================================
+# 1) busybox sleep 只吃整数，sleep 0.5 会报错并退化成忙循环烧 CPU
+# 2) 本固件 wpad-basic 没有 wpa_cli，iw disconnect 会被 supplicant 秒级
+#    自动重连，所以"主动断开无线"这条路不通
+# 3) /sys/class/net/X/carrier 在链路断开时会阻塞读，只能用 operstate
+# 4) br-lan 必须 force_link=1 + stp=0，否则拔线丢 IP / 插线 30s 空窗
+# 5) 光看 br-lan 有无 up 端口判断有线不可靠：2.4G AP 一直挂在桥上，
+#    所以拔网线不会触发 ifdown lan（hotplug 方案因此失效）
+
+BR=br-lan
+LOG=/tmp/meshctl-uplinkd.log
+WIFI_RETRY_GAP=20
+MESH_IF=""
+
+log() { echo "$(date +%H:%M:%S) $*" >> "$LOG"; logger -t meshctl-uplinkd "$*"; }
+
+detect_mesh_if() {
+    iw dev 2>/dev/null | awk '/^Interface/{n=$2} /type mesh point/{print n; exit}'
+}
+
+wired_up() {
+    for d in lan1 lan2 lan3 lan4; do
+        [ -e "/sys/class/net/$d" ] || continue
+        [ "$(cat /sys/class/net/$d/operstate 2>/dev/null)" = "up" ] && return 0
+    done
+    return 1
+}
+
+in_bridge() { [ -n "$MESH_IF" ] && [ -e "/sys/class/net/$BR/brif/$MESH_IF" ]; }
+
+log "daemon start (br=$BR)"
+
+last_wifi_try=0
+while true; do
+    # mesh 接口可能因 radio reload 重建，定期重探
+    if [ -z "$MESH_IF" ] || [ ! -e "/sys/class/net/$MESH_IF" ]; then
+        MESH_IF=$(detect_mesh_if)
+        [ -n "$MESH_IF" ] && log "mesh iface = $MESH_IF"
+    fi
+
+    if wired_up; then
+        # 有线在位：mesh 必须离开桥
+        if in_bridge; then
+            brctl delif "$BR" "$MESH_IF" 2>/dev/null
+            if in_bridge; then
+                log "ERROR: delif $MESH_IF failed"
+            else
+                log "wired up -> delif $MESH_IF (loop broken)"
+            fi
+        fi
+    else
+        # 有线断开：mesh 必须回到桥
+        if [ -z "$MESH_IF" ] || [ ! -e "/sys/class/net/$MESH_IF" ]; then
+            now=$(date +%s)
+            if [ $((now - last_wifi_try)) -ge $WIFI_RETRY_GAP ]; then
+                last_wifi_try=$now
+                log "mesh iface missing -> wifi up"
+                wifi up >/dev/null 2>&1
+            fi
+        elif ! in_bridge; then
+            brctl addif "$BR" "$MESH_IF" 2>/dev/null
+            if in_bridge; then
+                log "wired down -> addif $MESH_IF"
+            else
+                log "ERROR: addif $MESH_IF failed"
+            fi
+        fi
+    fi
+    sleep 1
+done

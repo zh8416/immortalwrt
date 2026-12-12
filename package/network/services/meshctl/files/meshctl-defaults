@@ -56,4 +56,54 @@ if [ -n "$(uci -q get dawn.@network[0])" ]; then
 	uci -q commit dawn
 fi
 
+# ---------- 4. br-lan：关 STP + force_link ----------
+# STP 开着时，网线插回后 lan 口要 listening->learning->forwarding（约 30s）
+# 才通，实测切换空窗 17s；关掉后空窗降到 1s（只丢 1 个包）。
+# force_link=1：拔线后桥没有 up 端口时 netifd 不会删 IP（否则设备彻底失联）。
+uci -q set network.@device[0].stp='0'
+uci -q set network.lan.force_link='1'
+uci -q commit network
+[ -d /sys/class/net/br-lan/bridge ] && echo 0 > /sys/class/net/br-lan/bridge/stp_state 2>/dev/null
+
+# ---------- 5. 回程 mesh 接口（802.11s） ----------
+# WDS 4addr 在 ath12k(WiFi7) 上不可用：AP 侧 station dump 恒空，驱动不维护
+# peer 表，上行能靠 TA 被动接收，下行帧无法寻址 -> ARP 通但 ICMP 单向不通。
+# 802.11s mesh 两端 plink ESTAB 正常，桥接实测 0% 丢包、RTT 1.5~2.9ms。
+#
+# 关键：mesh 接口【不设 network】，netifd 不会在 wifi reload 时把它塞回
+# br-lan；桥成员完全交给 meshctl-uplinkd 控制，避免"有线+无线并存"成环。
+if [ -z "$(uci -q get wireless.mesh_bh)" ]; then
+	mesh_radio=""
+	first_5g=""
+	for r in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-device$/\1/p"); do
+		[ "$(uci -q get wireless.$r.band)" = "5g" ] || continue
+		[ -z "$first_5g" ] && first_5g="$r"
+		ch=$(uci -q get wireless.$r.channel)
+		case "$ch" in
+			149|153|157|161|165|169|173|177) mesh_radio="$r"; break ;;
+		esac
+	done
+	[ -z "$mesh_radio" ] && mesh_radio="$first_5g"
+
+	if [ -n "$mesh_radio" ]; then
+		mesh_key=$(uci -q get meshctl.cfg.bh_key)
+		if [ -z "$mesh_key" ]; then
+			mesh_key=$(head -c 16 /dev/urandom | hexdump -e '16/1 "%02x"')
+			uci -q set meshctl.cfg.bh_key="$mesh_key"
+			uci -q commit meshctl
+		fi
+		uci -q set wireless.mesh_bh=wifi-iface
+		uci -q set wireless.mesh_bh.device="$mesh_radio"
+		uci -q set wireless.mesh_bh.mode='mesh'
+		mesh_id=$(uci -q get meshctl.cfg.bh_ssid)
+		[ -n "$mesh_id" ] || mesh_id='owrt-mesh-bh'
+		uci -q set wireless.mesh_bh.mesh_id="$mesh_id"
+		uci -q set wireless.mesh_bh.encryption='sae'
+		uci -q set wireless.mesh_bh.key="$mesh_key"
+		uci -q set wireless.mesh_bh.mesh_fwding='0'
+		uci -q set wireless.mesh_bh.disabled='0'
+		uci -q commit wireless
+	fi
+fi
+
 exit 0

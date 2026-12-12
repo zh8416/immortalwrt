@@ -3,7 +3,8 @@
 # 设计要点：
 #   - 单包安装，避免多子包漏装 / 版本不一致
 #   - 运行时自适应：按 board_name + 驱动类型 + role 决定行为
-#   - 回程：WDS 4addr（AP+STA 配对），仅 5GHz（中国大陆无 6GHz 频段）
+#   - 回程：802.11s mesh，仅 5GHz（中国大陆无 6GHz 频段）
+#     （WDS 4addr 在 ath12k/WiFi7 上不可用，实机验证后改用 mesh）
 #   - CAP 跑 server（MQTT broker + 拓扑汇总），RE 跑 agent（配置同步 + 状态上报）
 #   - 本地选路（topomon）、有线防环（loopdetect）、漫游（roam）分文件保留
 #   - PKGARCH:=all：纯 shell 脚本，一份包通用于所有架构
@@ -23,7 +24,7 @@ define Package/meshctl
   SECTION:=net
   CATEGORY:=Network
   SUBMENU:=Mesh
-  TITLE:=meshctl mesh suite (CAP/RE auto-role, WDS 5G backhaul)
+  TITLE:=meshctl mesh suite (CAP/RE auto-role, 802.11s 5G backhaul)
   URL:=https://github.com/zh8416/immortalwrt
   DEPENDS:=+ubus +ubusd +libopenssl +wpad-mesh-openssl +mosquitto-ssl +hostapd-common +iw
   PKGARCH:=all
@@ -32,7 +33,7 @@ endef
 define Package/meshctl/description
  OpenWrt native mesh control suite aligned with Xiaomi stock layout:
  CAP distributes config and aggregates topology; RE does local path
- selection and roaming. Backhaul uses WDS 4addr on 5GHz only.
+ selection and roaming. Backhaul uses 802.11s mesh on 5GHz only.
 endef
 
 define Package/meshctl/conffiles
@@ -49,6 +50,7 @@ define Package/meshctl/install
 	$(INSTALL_BIN) ./files/meshctl-roam $(1)/usr/sbin/meshctl-roam
 	$(INSTALL_BIN) ./files/topomon $(1)/usr/sbin/meshctl-topomon
 	$(INSTALL_BIN) ./files/loopdetect $(1)/usr/sbin/meshctl-loopdetect
+	$(INSTALL_BIN) ./files/meshctl-uplinkd $(1)/usr/sbin/meshctl-uplinkd
 
 	$(INSTALL_DIR) $(1)/usr/share/meshctl
 	$(INSTALL_DATA) ./files/meshctl-common.sh $(1)/usr/share/meshctl/meshctl-common.sh
@@ -61,6 +63,7 @@ define Package/meshctl/install
 	$(INSTALL_BIN) ./files/meshctl-server.init $(1)/etc/init.d/meshctl-server
 	$(INSTALL_BIN) ./files/meshctl-agent.init $(1)/etc/init.d/meshctl-agent
 	$(INSTALL_BIN) ./files/meshctl-roam.init $(1)/etc/init.d/meshctl-roam
+	$(INSTALL_BIN) ./files/meshctl-uplinkd.init $(1)/etc/init.d/meshctl-uplinkd
 
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/meshctl-defaults $(1)/etc/uci-defaults/99-meshctl-defaults
