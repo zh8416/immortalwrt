@@ -89,7 +89,12 @@ meshctl_band_steering() {
 
     # 简化：检测所有接口，5G 接口 RSSI 高的客户端优先留 5G
     # 实际频段引导需要 dawn/usteer 配置频段优先级
-    meshctl_log "band steering: 5G preferred (rssi > -65), 2.4G fallback (rssi < -70)"
+    # 主循环每 10 秒调一次，阈值没变就不重复打日志（否则一台 RE 每天刷 8600 条）
+    local sig="${reject_rssi}/${kick_rssi}"
+    if [ "$sig" != "$MESHCTL_BS_SIG" ]; then
+        MESHCTL_BS_SIG="$sig"
+        meshctl_log "band steering: 5G preferred (rssi > $kick_rssi), 2.4G fallback (rssi < $reject_rssi)"
+    fi
 }
 
 # ============ 主循环 ============
