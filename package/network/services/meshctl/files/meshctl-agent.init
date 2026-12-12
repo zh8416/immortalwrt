@@ -20,6 +20,11 @@ start_service() {
 		return 0
 	fi
 
+	# RE 不需要 MQTT broker（broker 只在 CAP 跑），停掉并关自启，
+	# 免得每台 RE 都空跑一个 mosquitto 白占内存
+	/etc/init.d/mosquitto stop >/dev/null 2>&1
+	/etc/init.d/mosquitto disable >/dev/null 2>&1
+
 	procd_open_instance
 	procd_set_param command "$PROG"
 	procd_set_param respawn 3600 5 5
