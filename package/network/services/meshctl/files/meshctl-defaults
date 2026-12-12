@@ -85,7 +85,15 @@ if [ -z "$(uci -q get wireless.mesh_bh)" ]; then
 	done
 	[ -z "$mesh_radio" ] && mesh_radio="$first_5g"
 
+	# ath11k(AX1800) 建不了 mesh 接口：实测 wifi reload 报
+	#   wpa_supplicant: Failed to bring up device phy0-mesh0: RTNETLINK answers: Not supported
+	# 这类机型只能做有线节点，跳过以免生成无效配置。
+	mesh_drv=""
 	if [ -n "$mesh_radio" ]; then
+		mesh_phy=$(uci -q get wireless.$mesh_radio.phy)
+		[ -n "$mesh_phy" ] && mesh_drv=$(basename "$(readlink -f /sys/class/ieee80211/$mesh_phy/device/driver 2>/dev/null)" 2>/dev/null)
+	fi
+	if [ -n "$mesh_radio" ] && [ "$mesh_drv" != "ath11k" ]; then
 		mesh_key=$(uci -q get meshctl.cfg.bh_key)
 		if [ -z "$mesh_key" ]; then
 			mesh_key=$(head -c 16 /dev/urandom | hexdump -e '16/1 "%02x"')

@@ -40,7 +40,7 @@ MESH_IF=""
 log() { echo "$(date +%H:%M:%S) $*" >> "$LOG"; logger -t meshctl-uplinkd "$*"; }
 
 detect_mesh_if() {
-    iw dev 2>/dev/null | awk '/^Interface/{n=$2} /type mesh point/{print n; exit}'
+    iw dev 2>/dev/null | awk '/Interface/{n=$2} /type mesh point/{print n; exit}'
 }
 
 wired_up() {
