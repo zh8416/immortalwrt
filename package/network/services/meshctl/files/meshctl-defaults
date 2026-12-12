@@ -114,4 +114,52 @@ if [ -z "$(uci -q get wireless.mesh_bh)" ]; then
 	fi
 fi
 
+# ---------- 6. wifiroam：关掉它的漫游与回程 ----------
+# 包自带默认配置是 roam.enabled=1 + 11r/k/v 全开，新刷机首启会写进
+# /etc/config/wireless 并 reload 射频，与 meshctl-roam 双引擎打架，
+# 还会给 IoT 老设备带来 FT 兼容问题。项目已定：漫游归 meshctl-roam，
+# wifiroam 只做发现/拓扑/终端/LuCI。
+if [ -n "$(uci -q get wifiroam.roam)" ]; then
+	uci -q set wifiroam.roam.enabled='0'
+	uci -q set wifiroam.roam.ft_over_ds='0'
+	uci -q set wifiroam.roam.k_neighbor='0'
+	uci -q set wifiroam.roam.k_beacon='0'
+	uci -q set wifiroam.roam.v_bss_transition='0'
+fi
+if [ -n "$(uci -q get wifiroam.backhaul)" ]; then
+	uci -q set wifiroam.backhaul.enabled='0'
+fi
+uci -q commit wifiroam 2>/dev/null
+
+# ---------- 7. NTP：统一时钟 ----------
+# 实测三台没同步时时钟差 1.5 小时，诊断页把"刚刚上报"算成"1 小时前"，
+# 日志也对不齐。设备无外网时至少都以 CAP 为准。
+uci -q set system.ntp.enabled='1'
+uci -q set system.ntp.enable_server='1'
+uci -q set system.ntp.server='192.168.1.1' 'ntp.tencent.com' 'ntp.aliyun.com'
+uci -q commit system
+/etc/init.d/sysntpd enable >/dev/null 2>&1
+
+# 回程 AP（4addr 遗留）必须禁用：它和 mesh 同频段却不可用，
+# 还会被 wifiroam 当成普通 SSID 下发漫游配置。
+# 用 uci show 的 section 名（可能是匿名 @wifi-iface[N]），逐个读 ssid 判断。
+for sec in $(uci show wireless 2>/dev/null | grep '.ssid=' | cut -d= -f1 | cut -d. -f2); do
+	case "$(uci -q get "wireless.$sec.ssid")" in
+		owrt-mesh-bh-*|wifiroam-bh*|MiMesh_*)
+			if [ "$(uci -q get "wireless.$sec.mode")" = "ap" ]; then
+				uci -q set "wireless.$sec.disabled=1"
+			fi
+			;;
+	esac
+done
+uci -q commit wireless 2>/dev/null
+
+# ---------- 8. 纯有线节点标记 ----------
+# ath11k 建不了 mesh（见第 5 段），把 uplinkd 切到"只做地址自愈"模式，
+# 避免它在没有 mesh 接口时每 20s 触发一次 wifi up。
+if [ "$mesh_drv" = "ath11k" ]; then
+	uci -q set meshctl.cfg.backhaul_enabled='0'
+	uci -q commit meshctl
+fi
+
 exit 0

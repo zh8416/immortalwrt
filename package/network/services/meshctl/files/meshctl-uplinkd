@@ -42,6 +42,9 @@ NOIP_LIMIT=15          # 连续多少秒没有 IPv4 触发自愈
 NOIP_RETRY_GAP=45      # 两次自愈动作的最小间隔，避免反复 ifup 打断 DHCP
 BOOT_GRACE=60          # 启动后多少秒内不做自愈（开机时 br-lan 本来就要等 DHCP）
 PEER_TIMEOUT=45        # mesh 在桥内但对端为 0 持续多少秒后重建无线
+# 纯有线节点（ath11k 等）：只做地址自愈，完全不碰无线/桥成员
+BACKHAUL_ENABLED=$(uci -q get meshctl.cfg.backhaul_enabled)
+[ -n "$BACKHAUL_ENABLED" ] || BACKHAUL_ENABLED=1
 # 兜底地址：连续自愈失败时挂上，保证还能 SSH 进去排查；DHCP 恢复后自动移除。
 # CAP 的 DHCP 池是 .100~.249，所以取 .250。
 # 必须用 /24 而不是 /32：地址被删掉时 192.168.1.0/24 的直连路由会一起消失，
@@ -171,7 +174,9 @@ while true; do
         [ -n "$MESH_IF" ] && log "mesh iface = $MESH_IF"
     fi
 
-    if wired_up; then
+    if [ "$BACKHAUL_ENABLED" = "0" ]; then
+        : # 纯有线节点：跳过所有 mesh/桥成员操作，仅保留下面的地址自愈
+    elif wired_up; then
         # 有线在位：mesh 必须离开桥
         if in_bridge; then
             brctl delif "$BR" "$MESH_IF" 2>/dev/null
