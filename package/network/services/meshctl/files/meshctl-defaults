@@ -70,8 +70,48 @@ uci -q commit network
 # peer 表，上行能靠 TA 被动接收，下行帧无法寻址 -> ARP 通但 ICMP 单向不通。
 # 802.11s mesh 两端 plink ESTAB 正常，桥接实测 0% 丢包、RTT 1.5~2.9ms。
 #
-# 关键：mesh 接口【不设 network】，netifd 不会在 wifi reload 时把它塞回
-# br-lan；桥成员完全交给 meshctl-uplinkd 控制，避免"有线+无线并存"成环。
+# 桥成员规则（按角色区分，不能一刀切）：
+#   CAP 是根节点，没有 uplinkd 负责加桥，所以这里必须设 network=lan；
+#   RE 必须【不设 network】，否则 wifi reload 后 netifd 会自动把它塞回桥，
+#   和有线并存成环（2026-12-12 实测成环 3 次）。RE 的桥成员只交给
+#   meshctl-uplinkd 控制。
+BOARD=$(cat /tmp/sysinfo/board_name 2>/dev/null)
+MESHCTL_ROLE=$(uci -q get meshctl.cfg.role)
+case "$MESHCTL_ROLE" in
+	cap|re) : ;;
+	*)
+		# 同一套 be 镜像刷 BE10000(CAP) 和 BE7000(RE)，首启必须按板型定角色，
+		# 否则两台都按 auto 升 cap（cap_ip 为空），mesh 配出来两边都进桥 -> 环。
+		case "$BOARD" in
+			*be10000*) MESHCTL_ROLE='cap' ;;
+			*)         MESHCTL_ROLE='re' ;;
+		esac
+		uci -q set meshctl.cfg.role="$MESHCTL_ROLE"
+		uci -q commit meshctl
+		;;
+esac
+
+# 首启地址与引导：
+# - CAP 固定 192.168.1.1、开 DHCP 服务
+# - RE 改成 DHCP 客户端、关掉自己的 DHCP（否则三台都默认 192.168.1.1 且都发地址）
+# - RE 的 meshctl.cap_ip 指向 CAP，否则 agent 不会去订阅配置，永远领不到随机密钥
+if [ "$MESHCTL_ROLE" = "cap" ]; then
+	uci -q set network.lan.ipaddr='192.168.1.1'
+	uci -q set network.lan.netmask='255.255.255.0'
+	uci -q set dhcp.lan.ignore='0'
+else
+	uci -q delete network.lan.ipaddr
+	uci -q delete network.lan.netmask
+	uci -q delete network.lan.gateway
+	uci -q delete network.lan.dns
+	uci -q set network.lan.proto='dhcp'
+	uci -q set dhcp.lan.ignore='1'
+	uci -q set meshctl.cfg.cap_ip='192.168.1.1'
+fi
+uci -q commit network
+uci -q commit dhcp
+uci -q commit meshctl
+
 if [ -z "$(uci -q get wireless.mesh_bh)" ]; then
 	mesh_radio=""
 	first_5g=""
@@ -95,8 +135,9 @@ if [ -z "$(uci -q get wireless.mesh_bh)" ]; then
 	fi
 	if [ -n "$mesh_radio" ] && [ "$mesh_drv" != "ath11k" ]; then
 		mesh_key=$(uci -q get meshctl.cfg.bh_key)
-		if [ -z "$mesh_key" ]; then
-			mesh_key=$(head -c 16 /dev/urandom | hexdump -e '16/1 "%02x"')
+		if [ -z "$mesh_key" ] && [ "$MESHCTL_ROLE" = "cap" ]; then
+			# 只在 CAP 首启随机生成一次；RE 通过 MQTT 领取，绝不写死在镜像里
+			mesh_key=$(dd if=/dev/urandom bs=16 count=1 2>/dev/null | md5sum 2>/dev/null | cut -c1-32)
 			uci -q set meshctl.cfg.bh_key="$mesh_key"
 			uci -q commit meshctl
 		fi
@@ -109,7 +150,16 @@ if [ -z "$(uci -q get wireless.mesh_bh)" ]; then
 		uci -q set wireless.mesh_bh.encryption='sae'
 		uci -q set wireless.mesh_bh.key="$mesh_key"
 		uci -q set wireless.mesh_bh.mesh_fwding='0'
-		uci -q set wireless.mesh_bh.disabled='0'
+		# CAP 立刻启用并设 network=lan（没有 uplinkd 帮它加桥）；
+		# RE 先禁用，等 agent 收到 CAP 下发的随机密钥后再启用，
+		# 且 RE 绝不设 network（防 wifi reload 后自动入桥成环）。
+		if [ "$MESHCTL_ROLE" = "cap" ] && [ -n "$mesh_key" ]; then
+			uci -q set wireless.mesh_bh.disabled='0'
+			uci -q set wireless.mesh_bh.network='lan'
+			uci -q set wireless.mesh_bh.key="$mesh_key"
+		else
+			uci -q set wireless.mesh_bh.disabled='1'
+		fi
 		uci -q commit wireless
 	fi
 fi

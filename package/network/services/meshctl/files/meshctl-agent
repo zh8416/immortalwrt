@@ -83,6 +83,21 @@ meshctl_apply_config() {
     # 回程参数（RE 真正要用的，P1 建 WDS 接口时读取）
     [ -n "$bh_ssid" ]  && uci set meshctl.cfg.bh_ssid="$bh_ssid"
     [ -n "$bh_key" ]   && uci set meshctl.cfg.bh_key="$bh_key"
+    # 关键：只写 meshctl.cfg 不够，wireless.mesh_bh.key 必须同步，
+    # 否则 CAP 改了密钥下发后 RE 仍用旧密钥，mesh 永远连不上。
+    # 只在密钥真的变化时 reload 对应 radio：RE 的 mesh 不设 network，
+    # netifd 不会把它塞回桥；uplinkd 会在接口重建后按有线状态重新决定桥成员，
+    # 不会造成"有线+无线并存"成环。
+    local key_changed=0
+    local mesh_dev=""
+    if [ -n "$bh_key" ] && [ -n "$(uci -q get wireless.mesh_bh)" ]; then
+        local old_key=$(uci -q get wireless.mesh_bh.key)
+        [ "$old_key" = "$bh_key" ] || key_changed=1
+        uci set wireless.mesh_bh.key="$bh_key"
+        uci set wireless.mesh_bh.mesh_id="$bh_ssid" 2>/dev/null
+        uci set wireless.mesh_bh.disabled='0'
+        mesh_dev=$(uci -q get wireless.mesh_bh.device)
+    fi
     [ -n "$bh_band" ]  && uci set meshctl.cfg.backhaul_band="$bh_band"
     [ -n "$bh_width" ] && uci set meshctl.cfg.backhaul_width="$bh_width"
     # 漫游阈值
@@ -91,6 +106,12 @@ meshctl_apply_config() {
     [ -n "$hysteresis" ]  && uci set meshctl.cfg.hysteresis="$hysteresis"
     [ -n "$roam_enabled" ] && uci set meshctl.cfg.roam_enabled="$roam_enabled"
     uci commit meshctl
+    uci commit wireless 2>/dev/null
+
+    if [ "$key_changed" = "1" ] && [ -n "$mesh_dev" ]; then
+        meshctl_log "mesh key changed -> wifi reload $mesh_dev"
+        wifi reload "$mesh_dev" >/dev/null 2>&1
+    fi
 
     # 收到 CAP 配置即视为已配网，关闭配网窗口
     meshctl_mark_configured
