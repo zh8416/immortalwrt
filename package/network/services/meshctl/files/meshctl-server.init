@@ -11,6 +11,19 @@ USE_PROCD=1
 
 PROG=/usr/sbin/meshctl-server
 
+# procd 只终止主进程；订阅用的 mosquitto_sub 是它的子进程，restart 时可能残留。
+# 残留的订阅进程会占住管道，新实例收到消息却不写文件（实测表现为节点文件
+# 停止更新、拓扑时间不动，但服务显示 running）。所以启停前都清一次。
+kill_stale_subscribers() {
+	local p c
+	for p in /proc/[0-9]*; do
+		c=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
+		case "$c" in
+			*mosquitto_sub*meshctl/re/status*) kill "${p#/proc/}" 2>/dev/null ;;
+		esac
+	done
+}
+
 start_service() {
 	. /usr/share/meshctl/meshctl-common.sh 2>/dev/null
 
@@ -21,6 +34,8 @@ start_service() {
 		logger -t meshctl "server: role=$role, skip (cap only)" 2>/dev/null
 		return 0
 	fi
+
+	kill_stale_subscribers
 
 	# CAP 必须是 broker 宿主；如果之前当作 RE 跑过，这里把 mosquitto 重新启起来
 	/etc/init.d/mosquitto enable >/dev/null 2>&1
@@ -37,4 +52,8 @@ start_service() {
 
 service_triggers() {
 	procd_add_reload_trigger meshctl
+}
+
+stop_service() {
+	kill_stale_subscribers
 }
