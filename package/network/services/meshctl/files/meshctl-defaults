@@ -1,0 +1,59 @@
+#!/bin/sh
+# 99-meshctl-defaults - 首次启动一次性初始化（仅 sysupgrade -n 后执行）
+#
+# 只做「必须在新固件上补齐」的事。节点 ID / 回程密钥等交给
+# meshctl-common.sh 懒生成，因为 uci-defaults 在 rcS 早期跑，
+# 那时 br-lan 往往还没建好，读不到 MAC。
+
+. /lib/functions.sh 2>/dev/null
+
+# ---------- 1. 补 LAN netmask ----------
+# 新固件 network.lan 可能没有 netmask 字段，只写 ipaddr 会被算成 /32，
+# 表现为 SSH/ARP 能通但网页打不开、跨网段全断（2026-12-12 实机踩过）
+lan_ip=$(uci -q get network.lan.ipaddr)
+case "$lan_ip" in
+	*/*)
+		: # 已是 CIDR 写法，跳过
+		;;
+	*)
+		if [ -n "$lan_ip" ] && [ -z "$(uci -q get network.lan.netmask)" ]; then
+			uci -q set network.lan.netmask='255.255.255.0'
+			uci -q commit network
+		fi
+		;;
+esac
+
+# ---------- 2. mosquitto 监听所有接口 ----------
+# OpenWrt 默认只监听 127.0.0.1，RE 连 CAP 会 Connection refused
+mkdir -p /etc/mosquitto
+cat > /etc/mosquitto/mosquitto.conf <<'EOF'
+listener 1883 0.0.0.0
+allow_anonymous true
+persistence false
+log_dest syslog
+EOF
+
+# ---------- 3. DAWN 默认关闭 ----------
+# 本项目 roam 引擎自己做双阈值 + 滞回引导，DAWN 常驻会重复接管 steering。
+# 另外 DAWN 默认 broadcast_ip 10.0.0.255 在 192.168.x LAN 下无效，会每秒刷
+# "Could not receive message"，负载飙到 9+（2026-12-11/12 两轮实机踩过）。
+if [ -x /etc/init.d/dawn ]; then
+	/etc/init.d/dawn stop >/dev/null 2>&1
+	/etc/init.d/dawn disable >/dev/null 2>&1
+fi
+
+# 顺手把 DAWN 的 multicast 参数改成当前 LAN 可用值，将来要启用时不再踩坑
+if [ -n "$(uci -q get dawn.@network[0])" ]; then
+	case "$lan_ip" in
+		*/*) base="${lan_ip%/*}" ;;
+		*)   base="$lan_ip" ;;
+	esac
+	if [ -n "$base" ]; then
+		uci -q set dawn.@network[0].broadcast_ip="$(echo "$base" | awk -F. '{print $1"."$2"."$3".255"}')"
+		uci -q set dawn.@network[0].server_ip="$base"
+	fi
+	uci -q set dawn.@network[0].network_option='3'
+	uci -q commit dawn
+fi
+
+exit 0

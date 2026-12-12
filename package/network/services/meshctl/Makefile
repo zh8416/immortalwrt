@@ -1,13 +1,69 @@
-# meshctl - 小米 mesh 套件（四机型通用：BE7000/BE10000/AX3600/AX1800）
-# 通用设计：运行时自适应，按 board_name/驱动类型分支
-# 结构：每个子包独立目录（meshctl-common/、meshctl-server/ 等），符合 OpenWrt 规范
-# 子包定义在各自子目录的 Makefile 里
+# meshctl - mesh 套件单包版（四机型通用：BE7000/BE10000/AX3600/AX1800）
+#
+# 设计要点：
+#   - 单包安装，避免多子包漏装 / 版本不一致
+#   - 运行时自适应：按 board_name + 驱动类型 + role 决定行为
+#   - 回程：WDS 4addr（AP+STA 配对），仅 5GHz（中国大陆无 6GHz 频段）
+#   - CAP 跑 server（MQTT broker + 拓扑汇总），RE 跑 agent（配置同步 + 状态上报）
+#   - 本地选路（topomon）、有线防环（loopdetect）、漫游（roam）分文件保留
+#   - PKGARCH:=all：纯 shell 脚本，一份包通用于所有架构
 
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=meshctl
-PKG_VERSION:=0.1
+PKG_VERSION:=0.2
 PKG_RELEASE:=1
 
 PKG_MAINTAINER:=zh8416
 PKG_LICENSE:=GPL-2.0-or-later
+
+include $(INCLUDE_DIR)/package.mk
+
+define Package/meshctl
+  SECTION:=net
+  CATEGORY:=Network
+  SUBMENU:=Mesh
+  TITLE:=meshctl mesh suite (CAP/RE auto-role, WDS 5G backhaul)
+  URL:=https://github.com/zh8416/immortalwrt
+  DEPENDS:=+ubus +ubusd +libopenssl +wpad-mesh-openssl +mosquitto-ssl +hostapd-common +iw
+  PKGARCH:=all
+endef
+
+define Package/meshctl/description
+ OpenWrt native mesh control suite aligned with Xiaomi stock layout:
+ CAP distributes config and aggregates topology; RE does local path
+ selection and roaming. Backhaul uses WDS 4addr on 5GHz only.
+endef
+
+define Package/meshctl/conffiles
+/etc/config/meshctl
+endef
+
+define Build/Compile
+endef
+
+define Package/meshctl/install
+	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_BIN) ./files/meshctl-server $(1)/usr/sbin/meshctl-server
+	$(INSTALL_BIN) ./files/meshctl-agent $(1)/usr/sbin/meshctl-agent
+	$(INSTALL_BIN) ./files/meshctl-roam $(1)/usr/sbin/meshctl-roam
+	$(INSTALL_BIN) ./files/topomon $(1)/usr/sbin/meshctl-topomon
+	$(INSTALL_BIN) ./files/loopdetect $(1)/usr/sbin/meshctl-loopdetect
+
+	$(INSTALL_DIR) $(1)/usr/share/meshctl
+	$(INSTALL_DATA) ./files/meshctl-common.sh $(1)/usr/share/meshctl/meshctl-common.sh
+	$(INSTALL_DATA) ./files/roam.conf $(1)/usr/share/meshctl/roam.conf
+
+	$(INSTALL_DIR) $(1)/etc/config
+	$(INSTALL_CONF) ./files/meshctl.config $(1)/etc/config/meshctl
+
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./files/meshctl-server.init $(1)/etc/init.d/meshctl-server
+	$(INSTALL_BIN) ./files/meshctl-agent.init $(1)/etc/init.d/meshctl-agent
+	$(INSTALL_BIN) ./files/meshctl-roam.init $(1)/etc/init.d/meshctl-roam
+
+	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) ./files/meshctl-defaults $(1)/etc/uci-defaults/99-meshctl-defaults
+endef
+
+$(eval $(call BuildPackage,meshctl))

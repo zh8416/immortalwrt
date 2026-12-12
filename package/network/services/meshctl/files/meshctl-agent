@@ -48,6 +48,9 @@ meshctl_collect_clients() {
 meshctl_build_status_json() {
     local board=$(meshctl_detect_board)
     local driver=$(meshctl_detect_wifi_driver)
+    local node_id=$(meshctl_node_id)
+    # 兜底：极端情况下读不到 MAC（br-lan/eth0/eth1 都缺失），退回 board 名
+    [ -z "$node_id" ] && node_id=$(echo "$board" | tr ',' '-')
     local rssi=$(meshctl_collect_rssi)
     local load=$(meshctl_collect_load)
     local clients=$(meshctl_collect_clients)
@@ -55,7 +58,7 @@ meshctl_build_status_json() {
 
     # 必须单行输出：mosquitto_sub | while read 按行读取，多行 JSON 会被拆散
     printf '{"id":"re-%s","role":"re","board":"%s","driver":"%s","rssi":%s,"load":%s,"clients":%s,"uptime":%s,"timestamp":%s}\n' \
-        "$(echo "$board" | tr ',' '-')" "$board" "$driver" "$rssi" "$load" "$clients" "$uptime" "$(date +%s)"
+        "$node_id" "$board" "$driver" "$rssi" "$load" "$clients" "$uptime" "$(date +%s)"
 }
 
 # ============ 配置应用 ============
@@ -67,29 +70,32 @@ meshctl_apply_config() {
 
     # 解析 JSON：统一用 sed（BusyBox 兼容，不依赖 jq，也不支持 grep -oP）
     # 字符串字段
-    local mesh_ssid=$(echo "$config_json" | sed -n 's/.*"mesh_ssid":"\([^"]*\)".*/\1/p')
-    local mesh_key=$(echo "$config_json" | sed -n 's/.*"mesh_key":"\([^"]*\)".*/\1/p')
+    local bh_ssid=$(echo "$config_json" | sed -n 's/.*"bh_ssid":"\([^"]*\)".*/\1/p')
+    local bh_key=$(echo "$config_json" | sed -n 's/.*"bh_key":"\([^"]*\)".*/\1/p')
+    local bh_band=$(echo "$config_json" | sed -n 's/.*"bh_band":"\([^"]*\)".*/\1/p')
     # 数字字段（可负）
+    local bh_width=$(echo "$config_json" | sed -n 's/.*"bh_width":\([0-9][0-9]*\).*/\1/p')
     local reject_rssi=$(echo "$config_json" | sed -n 's/.*"reject_rssi":\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
     local kick_rssi=$(echo "$config_json" | sed -n 's/.*"kick_rssi":\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
     local hysteresis=$(echo "$config_json" | sed -n 's/.*"hysteresis":\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
     local roam_enabled=$(echo "$config_json" | sed -n 's/.*"roam_enabled":\([01]\).*/\1/p')
 
-    # 应用漫游阈值到 UCI
+    # 回程参数（RE 真正要用的，P1 建 WDS 接口时读取）
+    [ -n "$bh_ssid" ]  && uci set meshctl.cfg.bh_ssid="$bh_ssid"
+    [ -n "$bh_key" ]   && uci set meshctl.cfg.bh_key="$bh_key"
+    [ -n "$bh_band" ]  && uci set meshctl.cfg.backhaul_band="$bh_band"
+    [ -n "$bh_width" ] && uci set meshctl.cfg.backhaul_width="$bh_width"
+    # 漫游阈值
     [ -n "$reject_rssi" ] && uci set meshctl.cfg.reject_rssi="$reject_rssi"
-    [ -n "$kick_rssi" ] && uci set meshctl.cfg.kick_rssi="$kick_rssi"
-    [ -n "$hysteresis" ] && uci set meshctl.cfg.hysteresis="$hysteresis"
+    [ -n "$kick_rssi" ]   && uci set meshctl.cfg.kick_rssi="$kick_rssi"
+    [ -n "$hysteresis" ]  && uci set meshctl.cfg.hysteresis="$hysteresis"
     [ -n "$roam_enabled" ] && uci set meshctl.cfg.roam_enabled="$roam_enabled"
     uci commit meshctl
 
-    # 应用 mesh SSID/密码（如果有）
-    if [ -n "$mesh_ssid" ]; then
-        meshctl_log "mesh ssid received: $mesh_ssid (application requires hostapd config, skipped in skeleton)"
-        # 实际 mesh 接口创建需要 hostapd/wpad 配置，这里只记录
-        meshctl_set_state "mesh_ssid" "$mesh_ssid"
-    fi
+    # 收到 CAP 配置即视为已配网，关闭配网窗口
+    meshctl_mark_configured
 
-    meshctl_log "config applied: reject_rssi=$reject_rssi kick_rssi=$kick_rssi hysteresis=$hysteresis roam=$roam_enabled"
+    meshctl_log "config applied: bh_ssid=$bh_ssid band=$bh_band width=$bh_width reject_rssi=$reject_rssi kick_rssi=$kick_rssi hysteresis=$hysteresis roam=$roam_enabled"
 }
 
 # ============ MQTT 同步 ============

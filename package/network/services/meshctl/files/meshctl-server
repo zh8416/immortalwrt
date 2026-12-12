@@ -22,7 +22,9 @@ MQTT_HEARTBEAT="meshctl/heartbeat"
 # 初始化拓扑文件
 meshctl_topo_init() {
     mkdir -p "$MESHCTL_NODES_DIR"
-    local cap_id="cap-$(meshctl_detect_board | tr ',' '-')"
+    local _nid=$(meshctl_node_id)
+    [ -z "$_nid" ] && _nid=$(meshctl_detect_board | tr ',' '-')
+    local cap_id="cap-$_nid"
     cat > "$MESHCTL_TOPO_FILE" <<EOF
 {
   "nodes": [
@@ -57,7 +59,9 @@ meshctl_collect_local_status() {
 
 # 重建拓扑文件：CAP 自身 + nodes 目录下所有 RE 节点（纯 shell，不依赖 jq）
 meshctl_topo_rebuild() {
-    local cap_id="cap-$(meshctl_detect_board | tr ',' '-')"
+    local _nid=$(meshctl_node_id)
+    [ -z "$_nid" ] && _nid=$(meshctl_detect_board | tr ',' '-')
+    local cap_id="cap-$_nid"
     local cap_load=$(cut -d' ' -f1 /proc/loadavg)
     local cap_board=$(meshctl_detect_board)
     local cap_driver=$(meshctl_detect_wifi_driver)
@@ -84,23 +88,27 @@ meshctl_distribute_config() {
     mosquitto_pub -h 127.0.0.1 -p 1883 -t "$MQTT_CAP_CONFIG" -m "$config_json" 2>/dev/null
 }
 
-# 构建配置 JSON（SSID/密码/阈值/信道）
+# 构建配置 JSON（回程 SSID/密钥/频段/带宽 + 漫游阈值）
 meshctl_build_config_json() {
-    local mesh_ssid=$(meshctl_get mesh_ssid)
-    local mesh_key=$(meshctl_get mesh_key)
+    local bh_ssid=$(meshctl_backhaul_ssid)
+    local bh_key=$(meshctl_backhaul_key)
+    local bh_band=$(meshctl_get backhaul_band)
+    local bh_width=$(meshctl_get backhaul_width)
     local reject_rssi=$(meshctl_get reject_rssi)
     local kick_rssi=$(meshctl_get kick_rssi)
     local hysteresis=$(meshctl_get hysteresis)
     local roam_enabled=$(meshctl_get roam_enabled)
 
+    [ -z "$bh_band" ] && bh_band="5g"
+    [ -z "$bh_width" ] && bh_width="80"
     [ -z "$reject_rssi" ] && reject_rssi="-70"
     [ -z "$kick_rssi" ] && kick_rssi="-65"
     [ -z "$hysteresis" ] && hysteresis="8"
-    [ -z "$roam_enabled" ] && roam_enabled="0"
+    [ -z "$roam_enabled" ] && roam_enabled="1"
 
     # 必须单行输出：mosquitto_sub | while read 按行读取，多行 JSON 会被拆散
-    printf '{"mesh_ssid":"%s","mesh_key":"%s","reject_rssi":%s,"kick_rssi":%s,"hysteresis":%s,"roam_enabled":%s}\n' \
-        "${mesh_ssid:-xq_mesh}" "${mesh_key:-}" "$reject_rssi" "$kick_rssi" "$hysteresis" "$roam_enabled"
+    printf '{"bh_ssid":"%s","bh_key":"%s","bh_band":"%s","bh_width":%s,"reject_rssi":%s,"kick_rssi":%s,"hysteresis":%s,"roam_enabled":%s}\n' \
+        "$bh_ssid" "$bh_key" "$bh_band" "$bh_width" "$reject_rssi" "$kick_rssi" "$hysteresis" "$roam_enabled"
 }
 
 # 订阅 RE 状态上报（后台循环）
