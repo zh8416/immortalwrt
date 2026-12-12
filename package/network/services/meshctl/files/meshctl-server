@@ -185,14 +185,11 @@ meshctl_server_main() {
 
     meshctl_log "meshctl-server ready (CAP)"
 
-    # 常驻看门狗：main 一旦返回脚本就退出，procd 会当成崩溃反复重启，
-    # 这里保持前台存活，并拉起意外退出的订阅进程
+    # 主循环只负责常驻。订阅和配置分发各自内部重连，不再用看门狗
+    # 重复拉起（busybox 的 pgrep 不支持 -f，旧写法会累积重复 mosquitto_sub）
     while true; do
-        sleep 30
-        if ! meshctl_proc_alive "mosquitto_sub.*meshctl/re/status"; then
-            meshctl_log "re_status subscription lost, restarting"
-            meshctl_sub_re_status &
-        fi
+        sleep 30 &
+        wait $!
     done
 }
 

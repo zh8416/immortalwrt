@@ -212,13 +212,13 @@ meshctl_agent_main() {
 
     meshctl_log "meshctl-agent ready (RE)"
 
-    # 常驻看门狗：main 返回会让脚本退出，procd 当成崩溃反复重启
+    # 主循环只负责让进程常驻。订阅/上报/心跳三个子任务内部都有
+    # while-true 重连，不需要看门狗再拉一份（旧版用 pgrep -f 检测，
+    # 但 busybox 的 pgrep 不支持 -f，每次都误判丢失，导致重复订阅累积）。
+    # sleep & + wait 让 SIGTERM 能及时打断，procd stop 后不留残进程。
     while true; do
-        sleep 30
-        if ! meshctl_proc_alive "mosquitto_sub.*meshctl/cap/config"; then
-            meshctl_log "cap_config subscription lost, restarting"
-            meshctl_sub_cap_config &
-        fi
+        sleep 30 &
+        wait $!
     done
 }
 

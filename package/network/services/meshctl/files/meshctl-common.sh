@@ -175,15 +175,20 @@ meshctl_log() {
 }
 
 # 判断某个命令行模式是否还在跑（看门狗用）
-# busybox 不一定带 pgrep，缺省时退回 ps + grep
+# busybox 的 pgrep 不支持 -f，ps 的输出又会按屏幕宽度截断（实测截在
+# "meshctl/cap/" 处，pattern 里的 config 永远匹配不到），所以直接读
+# /proc/*/cmdline 拿完整命令行再正则匹配
 meshctl_proc_alive() {
     local pattern="$1"
     [ -z "$pattern" ] && return 1
-    if command -v pgrep >/dev/null 2>&1; then
-        pgrep -f "$pattern" >/dev/null 2>&1
-    else
-        ps 2>/dev/null | grep -F "$pattern" | grep -qv 'grep'
-    fi
+    local p
+    for p in /proc/[0-9]*; do
+        [ -r "$p/cmdline" ] || continue
+        if tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -qE "$pattern"; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 # ============ 状态文件（参考小米 /var/run/topomon/） ============
