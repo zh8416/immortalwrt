@@ -53,19 +53,9 @@ meshctl_build_status_json() {
     local clients=$(meshctl_collect_clients)
     local uptime=$(cut -d. -f1 /proc/uptime)
 
-    cat <<EOF
-{
-  "id": "re-$(echo "$board" | tr ',' '-')",
-  "role": "re",
-  "board": "$board",
-  "driver": "$driver",
-  "rssi": $rssi,
-  "load": $load,
-  "clients": $clients,
-  "uptime": $uptime,
-  "timestamp": $(date +%s)
-}
-EOF
+    # 必须单行输出：mosquitto_sub | while read 按行读取，多行 JSON 会被拆散
+    printf '{"id":"re-%s","role":"re","board":"%s","driver":"%s","rssi":%s,"load":%s,"clients":%s,"uptime":%s,"timestamp":%s}\n' \
+        "$(echo "$board" | tr ',' '-')" "$board" "$driver" "$rssi" "$load" "$clients" "$uptime" "$(date +%s)"
 }
 
 # ============ 配置应用 ============

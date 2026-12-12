@@ -91,16 +91,9 @@ meshctl_build_config_json() {
     [ -z "$hysteresis" ] && hysteresis="8"
     [ -z "$roam_enabled" ] && roam_enabled="0"
 
-    cat <<EOF
-{
-  "mesh_ssid": "${mesh_ssid:-xq_mesh}",
-  "mesh_key": "${mesh_key:-}",
-  "reject_rssi": $reject_rssi,
-  "kick_rssi": $kick_rssi,
-  "hysteresis": $hysteresis,
-  "roam_enabled": $roam_enabled
-}
-EOF
+    # 必须单行输出：mosquitto_sub | while read 按行读取，多行 JSON 会被拆散
+    printf '{"mesh_ssid":"%s","mesh_key":"%s","reject_rssi":%s,"kick_rssi":%s,"hysteresis":%s,"roam_enabled":%s}\n' \
+        "${mesh_ssid:-xq_mesh}" "${mesh_key:-}" "$reject_rssi" "$kick_rssi" "$hysteresis" "$roam_enabled"
 }
 
 # 订阅 RE 状态上报（后台循环）
