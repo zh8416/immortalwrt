@@ -90,6 +90,9 @@ meshctl_apply_config() {
     # 不会造成"有线+无线并存"成环。
     local key_changed=0
     local mesh_dev=""
+    # 保险：若 uci-defaults 早期没建成 mesh section（全新刷机必现），
+    # 在收到 CAP 配置时补建，否则下面的 key 写入会静默失败、mesh 永远起不来。
+    meshctl_ensure_mesh_iface "re" >/dev/null 2>&1
     if [ -n "$bh_key" ] && [ -n "$(uci -q get wireless.mesh_bh)" ]; then
         local old_key=$(uci -q get wireless.mesh_bh.key)
         [ "$old_key" = "$bh_key" ] || key_changed=1
@@ -213,6 +216,9 @@ meshctl_agent_main() {
     fi
 
     meshctl_log "connecting to CAP at $cap_ip"
+
+    # 0. 补建 mesh 接口（防 uci-defaults 早期未建成）——wireless 此时已就绪
+    meshctl_ensure_mesh_iface "re"
 
     # 1. 记录当前状态
     meshctl_set_state "role" "re"

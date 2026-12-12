@@ -16,27 +16,24 @@ meshctl_detect_board() {
 # AX1800 实测 lsmod 里 ath12k 与 ath11k 同时存在，但 ath12k 没绑定任何 phy。
 # 唯一可靠依据是 /sys/class/ieee80211/*/device/driver 指向的真实模块。
 meshctl_detect_wifi_driver() {
-    local p d
+    local p d saw_ath11k=0
     # 注意：/sys/class/ieee80211 下的目录名随 wifi-scripts 版本而异
     # （upstream 叫 phy0/phy1，immortalwrt 这套直接叫 wl0/wl1），
     # 所以必须用通配 * 而不是 phy*，否则永远匹配不到、白白退到板型推断。
-    for p in /sys/class/ieee80211/*; do
+    #
+    # 关键（2026-12-12 实机）：BE7000 同时有 ath11k(wl0, 2.4G) 和 ath12k(wl1, 5G)，
+    # 若遇到第一个 ath11k 就 return，会把 Wi-Fi7 机型误判为 ath11k，进而
+    # meshctl_ensure_mesh_iface 直接跳过、mesh 建不起来。必须两遍扫描：
+    # 先找 ath12k，确认没有再认 ath11k。
+    for p in /sys/class/ieee80211/* /sys/class/net/wl*; do
         [ -e "$p" ] || continue
         d=$(basename "$(readlink -f "$p/device/driver" 2>/dev/null)" 2>/dev/null)
         case "$d" in
             ath12k*) echo "ath12k"; return 0 ;;
-            ath11k*) echo "ath11k"; return 0 ;;
+            ath11k*) saw_ath11k=1 ;;
         esac
     done
-    # 部分机型 phy 目录下没有 device 链接，改从 netdev 侧取
-    for p in /sys/class/net/wl*; do
-        [ -e "$p" ] || continue
-        d=$(basename "$(readlink -f "$p/device/driver" 2>/dev/null)" 2>/dev/null)
-        case "$d" in
-            ath12k*) echo "ath12k"; return 0 ;;
-            ath11k*) echo "ath11k"; return 0 ;;
-        esac
-    done
+    [ "$saw_ath11k" = "1" ] && { echo "ath11k"; return 0; }
     # fallback 1：按板型推断（仍比 lsmod 可靠）
     local board=$(meshctl_detect_board)
     case "$board" in
@@ -139,6 +136,82 @@ meshctl_backhaul_key() {
         uci -q commit meshctl
     fi
     echo "$k"
+}
+
+# ============ 运行时补建 mesh 接口 ============
+# 背景（2026-12-12 实机踩坑）：uci-defaults 在 rcS 早期执行，那时
+# /etc/config/wireless 还没生成，`uci show wireless` 为空，导致 mesh section
+# 创建分支被整体跳过。表现：全新 sysupgrade -n 后三台都没有 mesh 接口，
+# agent 收到 CAP 下发的密钥也只改不建（wireless.mesh_bh 不存在 -> apply_config
+# 里的 `uci set wireless.mesh_bh.key` 静默失败），无线回程彻底建不起来。
+#
+# 本函数在 agent/server 启动后调用（此时 wireless 已由 wifi-scripts 生成），
+# 负责把缺失的 mesh section 补齐。幂等：section 已存在时只校正，不重建。
+# 参数：$1 = cap | re（决定 network 成员与 disabled 策略）
+meshctl_ensure_mesh_iface() {
+    local role="$1"
+    local radio ch mesh_radio="" first_5g="" drv
+
+    # ath11k(AX1800/AX3600) 建不了 mesh（实测 RTNETLINK Not supported），跳过
+    drv=$(meshctl_detect_wifi_driver)
+    [ "$drv" = "ath11k" ] && return 0
+
+    # 选 5g radio：优先固定信道(149~177, 非 DFS 更稳)，否则退回第一个 5g
+    for radio in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-device$/\1/p"); do
+        [ "$(uci -q get wireless.$radio.band)" = "5g" ] || continue
+        [ -z "$first_5g" ] && first_5g="$radio"
+        ch=$(uci -q get wireless.$radio.channel)
+        case "$ch" in
+            149|153|157|161|165|169|173|177) mesh_radio="$radio"; break ;;
+        esac
+    done
+    [ -z "$mesh_radio" ] && mesh_radio="$first_5g"
+    [ -z "$mesh_radio" ] && {
+        meshctl_log "ensure_mesh: no 5g radio found, skip"
+        return 1
+    }
+
+    # 固定回程信道：CAP 用 161 作为全网基准；RE 跟随（避免 mesh 两端信道漂移）
+    local mesh_ch=$(uci -q get meshctl.cfg.backhaul_channel)
+    [ -z "$mesh_ch" ] && mesh_ch="161"
+    if [ "$(uci -q get wireless.$mesh_radio.channel)" != "$mesh_ch" ]; then
+        uci -q set wireless.$mesh_radio.channel="$mesh_ch"
+    fi
+
+    if [ -z "$(uci -q get wireless.mesh_bh)" ]; then
+        uci -q set wireless.mesh_bh=wifi-iface
+        uci -q set wireless.mesh_bh.device="$mesh_radio"
+        uci -q set wireless.mesh_bh.mode="mesh"
+        uci -q set wireless.mesh_bh.mesh_fwding="0"
+        meshctl_log "ensure_mesh: created wireless.mesh_bh on $mesh_radio role=$role"
+    fi
+
+    local key=$(meshctl_backhaul_key)
+    local ssid=$(meshctl_backhaul_ssid)
+    uci -q set wireless.mesh_bh.mesh_id="owrt-mesh-bh"
+    uci -q set wireless.mesh_bh.encryption="sae"
+    [ -n "$key" ]  && uci -q set wireless.mesh_bh.key="$key"
+    [ -n "$ssid" ] && uci -q set wireless.mesh_bh.mesh_id="$ssid"
+
+    if [ "$role" = "cap" ]; then
+        # CAP 是根节点，没有 uplinkd 帮它加桥，必须设 network=lan 并立即启用
+        uci -q set wireless.mesh_bh.network="lan"
+        uci -q set wireless.mesh_bh.disabled="0"
+    else
+        # RE 绝不设 network：桥成员交给 uplinkd 按有线状态切换，防成环。
+        # RE 的 key 由 CAP 通过 MQTT 下发，这里先保持 disabled，等 apply_config
+        # 收到密钥并写入后再启用（key_changed -> wifi reload）。
+        uci -q delete wireless.mesh_bh.network
+        if [ -n "$key" ] && [ "$(meshctl_get cap_ip)" = "192.168.1.1" ]; then
+            # cap_ip 已指向上级、且本地已有 key（首启或已从 CAP 领过）：直接启用，
+            # 不必等下一次 MQTT 广播，缩短新设备入网时间。
+            uci -q set wireless.mesh_bh.disabled="0"
+        else
+            uci -q set wireless.mesh_bh.disabled="1"
+        fi
+    fi
+    uci commit wireless
+    return 0
 }
 
 meshctl_is_configured() {

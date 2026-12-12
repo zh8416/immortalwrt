@@ -184,6 +184,10 @@ meshctl_server_main() {
     /etc/init.d/mosquitto start 2>/dev/null
     sleep 2
 
+    # 1.5 补建 CAP 侧 mesh 接口（防 uci-defaults 早期未建成）
+    # 此时 wireless 已由 wifi-scripts 生成，能正确选到 5g radio 并设 network=lan
+    meshctl_ensure_mesh_iface "cap"
+
     # 2. 初始化拓扑文件
     meshctl_topo_init
 
