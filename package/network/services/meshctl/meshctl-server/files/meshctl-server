@@ -106,7 +106,8 @@ EOF
 # 订阅 RE 状态上报（后台循环）
 meshctl_sub_re_status() {
     meshctl_log "subscribing RE status on $MQTT_RE_STATUS"
-    mosquitto_sub -h 127.0.0.1 -p 1883 -t "$MQTT_RE_STATUS" -C 0 2>/dev/null | while read -r status_json; do
+    # 注意：不能用 -C 0（mosquitto_sub 报 Invalid message count "0" 立即退出）
+    mosquitto_sub -h 127.0.0.1 -p 1883 -t "$MQTT_RE_STATUS" 2>/dev/null | while read -r status_json; do
         meshctl_log "received RE status: $status_json"
         # 解析 RE 状态并更新拓扑（简化：记录到节点文件）
         echo "$status_json" > "$MESHCTL_NODES_DIR/re-$(date +%s%N).json"

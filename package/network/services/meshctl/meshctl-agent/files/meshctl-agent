@@ -119,7 +119,8 @@ meshctl_sub_cap_config() {
     [ -z "$mqtt_port" ] && mqtt_port="1883"
 
     meshctl_log "subscribing CAP config on $cap_ip:$mqtt_port $MQTT_CAP_CONFIG"
-    mosquitto_sub -h "$cap_ip" -p "$mqtt_port" -t "$MQTT_CAP_CONFIG" -C 0 2>/dev/null | while read -r config_json; do
+    # 注意：不能用 -C 0（mosquitto_sub 报 Invalid message count "0" 立即退出）
+    mosquitto_sub -h "$cap_ip" -p "$mqtt_port" -t "$MQTT_CAP_CONFIG" 2>/dev/null | while read -r config_json; do
         meshctl_apply_config "$config_json"
     done
 }

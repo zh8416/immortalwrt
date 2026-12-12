@@ -39,7 +39,7 @@ meshctl_supports_mlo() {
 #   role          = cap | re | auto
 #   cap_ip        = CAP 的 IP（RE 用）
 #   mqtt_host     = MQTT broker 地址
-#   mqtt_port     = MQTT 端口（默认 8883）
+#   mqtt_port     = MQTT 端口（默认 1883，明文；TLS 场景改为 8883）
 #   mqtt_user     = MQTT 用户名
 #   mqtt_pass     = MQTT 密码
 #   mesh_ssid     = mesh 回程 SSID
