@@ -19,6 +19,15 @@ SETUP_STATE=/var/run/meshctl/setup.state
 LOG_TAG="meshctl-setupd"
 log() { logger -t "$LOG_TAG" "cgi: $*"; }
 
+# 与 meshctl-setupd 保持一致的临时网络/接口名。
+# 注意：这些必须在 CGI 里定义——create_network 写的 finish 脚本用 heredoc
+# 引用它们，若 CGI 未定义则展开成空，导致收尾时删错 network 段、防火墙
+# 移除逻辑失效（2026-12-13 实机：SETUP_INTERFACE 为空 -> setup 永远移除不掉）。
+SETUP_INTERFACE="setup"
+SETUP_STA_NET="setup_sta"
+SETUP_AP_NET="br-setup"
+DNSMASQ_CFG="/var/run/meshctl-setup-dnsmasq.conf"
+
 ROLE=$(meshctl_resolve_role 2>/dev/null)
 [ -n "$ROLE" ] || ROLE=$(uci -q get meshctl.cfg.role)
 
@@ -262,44 +271,82 @@ create_network() {
     meshctl_backhaul_key >/dev/null 2>&1
 
     # 后台应用网络 + 切换服务角色 + 自包含收尾。
-    # 关键教训（2026-12-13 实机）：旧版把收尾交给 setupd 主循环检测 setup.state
-    # 触发 setup_cleanup，但后台子 shell 里 meshctl-server restart 一旦卡住、
-    # 或子 shell 被 uhttpd 回收，echo done 就写不进去，setup_cleanup 永远不触发
-    # ——结果 setup AP 不删、configured 不标记、主 dnsmasq 不恢复（LAN DHCP 全断）。
-    # 新版让收尾自包含：不依赖 setupd，自己删 setup AP、停 helper、恢复主服务。
-    (
-        sleep 2
-        /etc/init.d/network reload >/dev/null 2>&1
-        wifi reload >/dev/null 2>&1
-        # 角色已从 re 切到 cap：停掉 RE 专属服务，启动 CAP 的 server
-        /etc/init.d/meshctl-agent stop >/dev/null 2>&1
-        /etc/init.d/meshctl-agent disable >/dev/null 2>&1
-        /etc/init.d/meshctl-uplinkd stop >/dev/null 2>&1
-        /etc/init.d/meshctl-roam stop >/dev/null 2>&1
-        /etc/init.d/mosquitto enable >/dev/null 2>&1
-        /etc/init.d/mosquitto start >/dev/null 2>&1
-        /etc/init.d/meshctl-server enable >/dev/null 2>&1
-        /etc/init.d/meshctl-server restart >/dev/null 2>&1
-        # 收尾：停 setupd、删 setup AP/sta、恢复主 dnsmasq（配网期被停）、
-        # 从防火墙移除 setup、标记 configured。全部自包含，不等 setupd。
-        /etc/init.d/meshctl-setupd stop >/dev/null 2>&1
-        /etc/init.d/meshctl-setupd disable >/dev/null 2>&1
-        for p in /proc/[0-9]*; do
-            c=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
-            case "$c" in *meshctl-setup-dnsmasq*) kill "${p#/proc/}" >/dev/null 2>&1 ;; esac
-        done
-        uci -q delete wireless.setup_ap
-        uci -q delete wireless.setup_sta
-        uci -q delete network.setup
-        uci -q delete network.setup_sta
-        uci commit wireless
-        uci commit network
-        # 主 dnsmasq 配网期被 setupd 停掉，这里必须 restart（reload 对 stopped 无效）
-        /etc/init.d/dnsmasq restart >/dev/null 2>&1
-        meshctl_mark_configured
-        echo "done at $(date +%H:%M:%S) role=cap lan=$lan_ip" > "$SETUP_STATE"
-        log "create success: lan=$lan_ip dhcp=$dhstart+$dhlimit, services switched to CAP, setup cleaned"
-    ) >/dev/null 2>&1 &
+    # 关键教训（2026-12-13 实机两轮）：
+    #  1) 旧版把收尾交给 setupd 主循环检测 setup.state 触发 setup_cleanup，
+    #     但子 shell 一旦没写 done，setup_cleanup 永远不触发。
+    #  2) 即便改成自包含收尾，只要收尾逻辑还跑在 uhttpd fork 的子 shell 里，
+    #     uhttpd 响应完请求退出时会把整个进程组带走，子 shell 跑一半就死
+    #     （实测：LAN IP 改了、server 起了，但收尾没完成，setupd/uhttpd 全死）。
+    # 解法：把收尾写成独立脚本文件，用 nohup + setsid 彻底脱离 uhttpd 进程组，
+    # 保证它一定跑完。
+    local FINISH_SH="/tmp/meshctl-setup-finish.sh"
+    cat > "$FINISH_SH" <<FINISHEOF
+#!/bin/sh
+. /lib/functions.sh 2>/dev/null
+. /usr/share/meshctl/meshctl-common.sh 2>/dev/null
+LAN_IP="$lan_ip"
+DHSTART="$dhstart"
+DHLIMIT="$dhlimit"
+SETUP_STATE="$SETUP_STATE"
+SETUP_INTERFACE="$SETUP_INTERFACE"
+SETUP_STA_NET="$SETUP_STA_NET"
+SETUP_AP_NET="$SETUP_AP_NET"
+DNSMASQ_CFG="$DNSMASQ_CFG"
+log() { logger -t meshctl-setupd "cgi: \$*"; }
+step() { logger -t meshctl-setupd "cgi-finish: step \$*"; }
+
+step "start pid=\$\$ ppid=\$PPID"
+sleep 2
+step "network reload"
+/etc/init.d/network reload >/dev/null 2>&1
+step "wifi reload"
+wifi reload >/dev/null 2>&1
+# 角色已从 re 切到 cap：停掉 RE 专属服务，启动 CAP 的 server
+/etc/init.d/meshctl-agent stop >/dev/null 2>&1
+/etc/init.d/meshctl-agent disable >/dev/null 2>&1
+/etc/init.d/meshctl-uplinkd stop >/dev/null 2>&1
+/etc/init.d/meshctl-roam stop >/dev/null 2>&1
+/etc/init.d/mosquitto enable >/dev/null 2>&1
+/etc/init.d/mosquitto start >/dev/null 2>&1
+/etc/init.d/meshctl-server enable >/dev/null 2>&1
+step "meshctl-server restart"
+/etc/init.d/meshctl-server restart >/dev/null 2>&1
+step "server restarted, stopping setupd"
+# 收尾：停 setupd、删 setup AP/sta、恢复主 dnsmasq、从防火墙移除 setup、标记 configured
+/etc/init.d/meshctl-setupd stop >/dev/null 2>&1
+/etc/init.d/meshctl-setupd disable >/dev/null 2>&1
+for p in /proc/[0-9]*; do
+    c=\$(tr '\0' ' ' < "\$p/cmdline" 2>/dev/null)
+    case "\$c" in *meshctl-setup-dnsmasq*) kill "\${p#/proc/}" >/dev/null 2>&1 ;; esac
+done
+uci -q delete wireless.setup_ap
+uci -q delete wireless.setup_sta
+uci -q delete network.\$SETUP_INTERFACE
+uci -q delete network.\$SETUP_STA_NET
+uci commit wireless
+uci commit network
+# 主 dnsmasq 配网期被 setupd 停掉，必须 restart（reload 对 stopped 无效）
+step "dnsmasq restart"
+/etc/init.d/dnsmasq restart >/dev/null 2>&1
+step "firewall cleanup"
+if [ -n "\$(uci -q get firewall.@zone[0])" ]; then
+    nets_new=""
+    for n in \$(uci -q get firewall.@zone[0].network); do
+        [ "\$n" != "\$SETUP_INTERFACE" ] && nets_new="\$nets_new \$n"
+    done
+    uci -q set firewall.@zone[0].network="\$(echo \$nets_new)"
+    uci commit firewall
+    /etc/init.d/firewall reload >/dev/null 2>&1
+fi
+meshctl_mark_configured
+echo "done at \$(date +%H:%M:%S) role=cap lan=\$LAN_IP" > "\$SETUP_STATE"
+log "create success: lan=\$LAN_IP dhcp=\$DHSTART+\$DHLIMIT, services switched to CAP, setup cleaned"
+FINISHEOF
+    chmod +x "$FINISH_SH"
+    # setsid 让收尾进程脱离 uhttpd 的进程组/控制终端（busybox 无 nohup，
+    # setsid 本身已足够）；stdin/stdout/stderr 全部重定向，确保 uhttpd 退出
+    # 不会带走它，收尾一定跑完。
+    setsid sh "$FINISH_SH" >/dev/null 2>&1 </dev/null &
     return 0
 }
 

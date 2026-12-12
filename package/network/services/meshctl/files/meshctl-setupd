@@ -89,6 +89,11 @@ setup_network_start() {
     # 端口冲突处理：主 dnsmasq 已绑 0.0.0.0:67，独立实例再绑会 "Address in use"
     # 起不来。配网期主 LAN 的 DHCP 不是重点（设备还没入网），所以配网窗口
     # 内临时停主 dnsmasq，让独立实例独占 67；窗口结束/配网完成再恢复。
+    #
+    # 关键（2026-12-13 实机）：/etc/init.d/dnsmasq stop 后 procd 可能立刻把主
+    # 实例 respawn 拉起来重新占 67，导致配网实例绑端口失败（&& 短路，连 log 都
+    # 不打印，配网窗口静默缺 DHCP）。所以 stop 后要轮询确认 67 真释放，配网实例
+    # 启动失败要重试，且禁掉主实例的 respawn 避免抢端口。
     mkdir -p /var/run/meshctl-setup-dnsmasq
     cat > "$DNSMASQ_CFG" <<EOF
 interface=$SETUP_AP_NET
@@ -98,9 +103,29 @@ dhcp-option=3,$SETUP_IP
 dhcp-option=6,$SETUP_IP
 pid-file=/var/run/meshctl-setup-dnsmasq.pid
 EOF
+
+    # 停主 dnsmasq 并禁用其 procd 自动 respawn，防止它抢回 67 端口
     /etc/init.d/dnsmasq stop >/dev/null 2>&1
-    sleep 1
-    dnsmasq -C "$DNSMASQ_CFG" >/dev/null 2>&1 && log "setup dnsmasq started on $SETUP_AP_NET (main dhcp paused)"
+    /etc/init.d/dnsmasq disable >/dev/null 2>&1
+    # 轮询等待 67 端口真正释放（最多 5 秒）
+    local i=0
+    while [ $i -lt 10 ] && netstat -lnpu 2>/dev/null | grep -q ":67 "; do
+        sleep 0.5; i=$((i+1))
+        # procd 若把主实例拉起，再停一次
+        netstat -lnpu 2>/dev/null | grep -q ":67 " && /etc/init.d/dnsmasq stop >/dev/null 2>&1
+    done
+
+    # 启动配网实例，失败重试（最多 5 次）
+    local try=0
+    while [ $try -lt 5 ]; do
+        if dnsmasq -C "$DNSMASQ_CFG" >/dev/null 2>&1; then
+            log "setup dnsmasq started on $SETUP_AP_NET (main dhcp paused)"
+            break
+        fi
+        try=$((try+1))
+        sleep 1
+    done
+    [ $try -ge 5 ] && log "ERROR: setup dnsmasq failed to start after 5 tries"
 }
 
 # ---- 开放配网 AP + 临时 station ----
@@ -187,6 +212,8 @@ setup_web_stop() {
 # 配网期临时停掉的主 dnsmasq / 改动的防火墙，窗口结束要恢复，
 # 否则配网结束后 LAN 没有 DHCP、setup 接口还挂在 firewall 里。
 setup_restore_main() {
+    # 配网期 disable 过主 dnsmasq，恢复时先 enable（让 procd respawn 生效）再 start
+    /etc/init.d/dnsmasq enable >/dev/null 2>&1
     /etc/init.d/dnsmasq start >/dev/null 2>&1
     # 从 firewall lan zone 移除 setup 接口（如果还在）
     if [ -n "$(uci -q get firewall.@zone[0])" ]; then
@@ -244,6 +271,18 @@ setup_cleanup() {
 # ---- 主循环 ----
 setupd_main() {
     log "setupd start (configured=$(meshctl_get configured), setup_enabled=$(meshctl_get setup_enabled))"
+
+    # 等待网络栈就绪再搭配网窗口。setupd 由 procd 在启动早期拉起（START=88），
+    # 此时 netifd/bridge/radio 可能尚未就绪，ifup/wifi reload 会等待或失败，
+    # 串行执行还会拖慢甚至卡住初始化（2026-12-13 实机：配网 AP/dnsmasq 没建起）。
+    # 最多等 30 秒，等 br-lan 拿到地址或 netifd 可用；超时也继续（尽力而为）。
+    local w=0
+    while [ $w -lt 30 ]; do
+        if ip -4 addr show br-lan 2>/dev/null | grep -q "inet "; then break; fi
+        sleep 1; w=$((w+1))
+    done
+    [ $w -ge 30 ] && log "WARN: br-lan still without IPv4 after 30s, proceeding anyway"
+
     local window=$(meshctl_get setup_window)
     [ -n "$window" ] || window=600
     local deadline=$(( $(date +%s) + window ))
@@ -259,15 +298,17 @@ setupd_main() {
             return 0
         fi
         # 超时：关闭配网窗口，停掉 helper 并恢复主服务。
-        # 注意：这里 return 0 后 procd 会 respawn 重开窗口（configured 仍为 0），
-        # 这是有意为之——用户可能没配完就超时，重启/重开窗口给重试机会。
-        # 但每次重开都会重新停主 dnsmasq，所以恢复逻辑必须可靠。
+        # 注意：return 0 后 procd 会 respawn 重开窗口（configured 仍为 0），
+        # 给用户重试机会。但频繁重建网络（停主 dnsmasq/建桥/reload wifi）容易
+        # 叠加出问题，所以超时后先冷静 60 秒再退出，让 procd 不要立刻重启。
         if [ $(date +%s) -ge "$deadline" ]; then
             log "setup window expired (${window}s), stopping helpers, restoring main services"
             setup_web_stop
             kill $(cat /var/run/meshctl-setup-dnsmasq.pid 2>/dev/null) >/dev/null 2>&1
             kill_by_cmdline "$DNSMASQ_CFG"
             setup_restore_main
+            # 冷静期：避免 procd 立刻 respawn 导致网络反复重建
+            sleep 60
             return 0
         fi
         sleep 2
