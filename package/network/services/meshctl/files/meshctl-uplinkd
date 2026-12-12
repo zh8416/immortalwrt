@@ -37,10 +37,98 @@ LOG=/tmp/meshctl-uplinkd.log
 WIFI_RETRY_GAP=20
 MESH_IF=""
 
+# ---- 地址自愈（见下方 heal_addr 说明）----
+NOIP_LIMIT=15          # 连续多少秒没有 IPv4 触发自愈
+NOIP_RETRY_GAP=45      # 两次自愈动作的最小间隔，避免反复 ifup 打断 DHCP
+BOOT_GRACE=60          # 启动后多少秒内不做自愈（开机时 br-lan 本来就要等 DHCP）
+# 兜底地址：连续自愈失败时挂上，保证还能 SSH 进去排查；DHCP 恢复后自动移除。
+# CAP 的 DHCP 池是 .100~.249，所以取 .250。
+# 必须用 /24 而不是 /32：地址被删掉时 192.168.1.0/24 的直连路由会一起消失，
+# /32 不会把它建回来，回程没有路由，照样连不上。
+FALLBACK_IP=$(uci -q get meshctl.cfg.fallback_ip)
+[ -n "$FALLBACK_IP" ] || FALLBACK_IP="192.168.1.250/24"
+noip_secs=0
+last_heal=0
+heal_fail=0
+
 log() { echo "$(date +%H:%M:%S) $*" >> "$LOG"; logger -t meshctl-uplinkd "$*"; }
 
 detect_mesh_if() {
     iw dev 2>/dev/null | awk '/Interface/{n=$2} /type mesh point/{print n; exit}'
+}
+
+has_ipv4() {
+    ip -4 addr show dev "$BR" 2>/dev/null | grep -q "inet "
+}
+
+fallback_active() {
+    local a="${FALLBACK_IP%%/*}"
+    ip -4 addr show dev "$BR" 2>/dev/null | grep -q "inet $a/"
+}
+
+# 除兜底地址之外的第一个 IPv4（没有则输出空）——用来区分"真的拿到地址了"
+# 和"只是挂着兜底地址"，否则兜底一挂上就会被当成已恢复，DHCP 再也不重试。
+primary_ipv4() {
+    local a="${FALLBACK_IP%%/*}"
+    ip -4 addr show dev "$BR" 2>/dev/null | awk '/inet /{print $2}' | while read -r ip; do
+        [ -n "$a" ] && [ "${ip%%/*}" = "$a" ] && continue
+        echo "$ip"
+        break
+    done
+}
+
+# br-lan 连续无 IPv4 时自愈。
+#
+# 场景：RE 作为 DHCP 客户端（wifiroam 配对后会把子节点改成中继 AP 模式，
+# 关掉本地 DHCP、br-lan 走 dhcp proto）。此时若 udhcpc 被误杀、或 ifdown
+# 之后 ifup 没跑完，设备会变成"二层可见、无 IPv4"，dropbear 只监听 IPv4，
+# 于是彻底失联，只能物理重启。（2026-12-12 实测踩到）
+#
+# 自愈动作按 proto 区分，不做假设：
+#   dhcp     -> 拉起 udhcpc（ifup lan 在已 up 的接口上是空操作）
+#   static   -> ifup lan 重新下发配置
+#   其它/未知 -> ifup lan 兜底
+heal_addr() {
+    local proto
+    proto=$(uci -q get network.lan.proto)
+    log "WARN: $BR 无 IPv4 已 ${noip_secs}s, proto=${proto:-unknown} -> 尝试自愈"
+
+    ip link set "$BR" up 2>/dev/null
+
+    case "$proto" in
+        dhcp)
+            # udhcpc 卡死时 ifup 不会重新起进程，必须先清掉。
+            # 只认 cmdline 首词是 udhcpc 的进程：否则任何命令行里同时出现
+            # "udhcpc" 和 "br-lan" 的 shell（比如管理员自己的诊断命令）也会被误杀。
+            for p in /proc/[0-9]*; do
+                c=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
+                [ -n "$c" ] || continue
+                [ "${c%% *}" = "udhcpc" ] || continue
+                case "$c" in
+                    *"$BR"*) kill "${p#/proc/}" 2>/dev/null ;;
+                esac
+            done
+            sleep 1
+            ifup lan >/dev/null 2>&1
+            ;;
+        *)
+            ifup lan >/dev/null 2>&1
+            ;;
+    esac
+
+    sleep 4
+    if [ -n "$(primary_ipv4)" ]; then
+        log "addr healed: $(primary_ipv4)"
+        heal_fail=0
+    else
+        heal_fail=$((heal_fail + 1))
+        log "ERROR: 自愈后仍无 IPv4（第 $heal_fail 次，可能上游无 DHCP 或链路不通）"
+        if [ "$heal_fail" -ge 2 ] && ! fallback_active; then
+            ip addr add "$FALLBACK_IP" dev "$BR" 2>/dev/null && \
+                log "FALLBACK: 已添加兜底地址 $FALLBACK_IP（DHCP 恢复后自动移除）"
+        fi
+    fi
+    noip_secs=0
 }
 
 wired_up() {
@@ -55,6 +143,7 @@ in_bridge() { [ -n "$MESH_IF" ] && [ -e "/sys/class/net/$BR/brif/$MESH_IF" ]; }
 
 log "daemon start (br=$BR)"
 
+START_TS=$(date +%s)
 last_wifi_try=0
 while true; do
     # mesh 接口可能因 radio reload 重建，定期重探
@@ -91,5 +180,28 @@ while true; do
             fi
         fi
     fi
+    # ---- 地址自愈 ----
+    # 用 primary_ipv4 而不是 has_ipv4：兜底地址在位时仍要继续重试 DHCP，
+    # 否则挂上 .250 那一刻就被当成"已恢复"，真正的地址永远拿不回来。
+    if [ -n "$(primary_ipv4)" ]; then
+        noip_secs=0
+        heal_fail=0
+        if fallback_active; then
+            ip addr del "$FALLBACK_IP" dev "$BR" 2>/dev/null && \
+                log "DHCP 已恢复，移除兜底地址 $FALLBACK_IP"
+        fi
+    else
+        noip_secs=$((noip_secs + 1))
+        now=$(date +%s)
+        enough_time=$((now - last_heal))
+        booted=$((now - START_TS))
+        if [ "$noip_secs" -ge "$NOIP_LIMIT" ]; then
+            if [ "$enough_time" -ge "$NOIP_RETRY_GAP" ] && [ "$booted" -ge "$BOOT_GRACE" ]; then
+                last_heal=$now
+                heal_addr
+            fi
+        fi
+    fi
+
     sleep 1
 done
