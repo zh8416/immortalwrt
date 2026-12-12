@@ -87,6 +87,13 @@ jobs:
           echo "--- 架构确认 ---"
           grep -E 'CONFIG_TARGET_ARCH_PACKAGES' .config | head -2
 
+      - name: Build tools and toolchain
+        # 必须先建 host 工具与交叉工具链：直接 make package/xxx/compile 会因为
+        # staging_dir/host/bin 下缺 libdeflate-gzip / openssl 而失败
+        run: |
+          make tools/install -j$(nproc) V=s 2>&1 | tail -25
+          make toolchain/install -j$(nproc) V=s 2>&1 | tail -25
+
       - name: Build packages
         run: |
           make package/libs/libnetfilter-queue/compile -j$(nproc) V=s 2>&1 | tail -20

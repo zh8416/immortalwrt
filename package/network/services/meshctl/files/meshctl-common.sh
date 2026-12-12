@@ -17,7 +17,19 @@ meshctl_detect_board() {
 # 唯一可靠依据是 /sys/class/ieee80211/*/device/driver 指向的真实模块。
 meshctl_detect_wifi_driver() {
     local p d
-    for p in /sys/class/ieee80211/phy*; do
+    # 注意：/sys/class/ieee80211 下的目录名随 wifi-scripts 版本而异
+    # （upstream 叫 phy0/phy1，immortalwrt 这套直接叫 wl0/wl1），
+    # 所以必须用通配 * 而不是 phy*，否则永远匹配不到、白白退到板型推断。
+    for p in /sys/class/ieee80211/*; do
+        [ -e "$p" ] || continue
+        d=$(basename "$(readlink -f "$p/device/driver" 2>/dev/null)" 2>/dev/null)
+        case "$d" in
+            ath12k*) echo "ath12k"; return 0 ;;
+            ath11k*) echo "ath11k"; return 0 ;;
+        esac
+    done
+    # 部分机型 phy 目录下没有 device 链接，改从 netdev 侧取
+    for p in /sys/class/net/wl*; do
         [ -e "$p" ] || continue
         d=$(basename "$(readlink -f "$p/device/driver" 2>/dev/null)" 2>/dev/null)
         case "$d" in

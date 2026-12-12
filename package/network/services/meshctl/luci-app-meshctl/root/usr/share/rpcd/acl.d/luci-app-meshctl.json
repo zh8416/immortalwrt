@@ -1,0 +1,14 @@
+{
+	"luci-app-meshctl": {
+		"description": "Grant access to meshctl status and diagnostics",
+		"read": {
+			"file": {
+				"/usr/sbin/meshctl-status": [ "exec" ]
+			},
+			"ubus": {
+				"service": [ "list" ]
+			}
+		},
+		"write": {}
+	}
+}

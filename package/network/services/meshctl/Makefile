@@ -51,6 +51,7 @@ define Package/meshctl/install
 	$(INSTALL_BIN) ./files/topomon $(1)/usr/sbin/meshctl-topomon
 	$(INSTALL_BIN) ./files/loopdetect $(1)/usr/sbin/meshctl-loopdetect
 	$(INSTALL_BIN) ./files/meshctl-uplinkd $(1)/usr/sbin/meshctl-uplinkd
+	$(INSTALL_BIN) ./files/meshctl-status $(1)/usr/sbin/meshctl-status
 
 	$(INSTALL_DIR) $(1)/usr/share/meshctl
 	$(INSTALL_DATA) ./files/meshctl-common.sh $(1)/usr/share/meshctl/meshctl-common.sh

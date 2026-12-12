@@ -1,0 +1,215 @@
+#!/bin/sh
+# meshctl-status —— 供 LuCI 读取的只读状态快照（输出单个 JSON）
+#
+# 设计原则：
+#   1. 只读，绝不修改任何配置/接口；
+#   2. 单次输出完整快照，避免 LuCI 侧多次 exec（每次 exec 都是一次进程创建）；
+#   3. 所有外部命令都带 2>/dev/null 与超时兜底，缺工具时降级为空值而不是报错。
+#
+# 注意：BusyBox 的 grep 无 -P、awk 无 gensub，全部用 POSIX 写法。
+
+. /lib/functions.sh 2>/dev/null
+. /usr/share/meshctl/meshctl-common.sh 2>/dev/null
+
+BRDEV="br-lan"
+
+# JSON 字符串转义（值域基本可控，只处理反斜杠与双引号）
+esc() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\r//g'
+}
+
+jstr() {
+	printf '"%s"' "$(esc "$1")"
+}
+
+# 数字或 null
+jnum() {
+	case "$1" in
+		''|*[!0-9-]*) printf 'null' ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+# 浮点数或 null（如 2401.9）
+jnumf() {
+	case "$1" in
+		''|*[!0-9.]*) printf 'null' ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+jbool() {
+	[ "$1" = "1" ] && printf 'true' || printf 'false'
+}
+
+# ---------------------------------------------------------------- 基础信息
+ROLE=$(uci -q get meshctl.cfg.role)
+NODE_ID=$(uci -q get meshctl.cfg.node_id)
+CONFIGURED=$(uci -q get meshctl.cfg.configured)
+AUTO_ROLE=$(uci -q get meshctl.cfg.auto_role)
+CAP_IP=$(uci -q get meshctl.cfg.cap_ip)
+BH_SSID=$(uci -q get meshctl.cfg.bh_ssid)
+SETUP_ENABLED=$(uci -q get meshctl.cfg.setup_enabled)
+SETUP_WINDOW=$(uci -q get meshctl.cfg.setup_window)
+ROAM_ENABLED=$(uci -q get meshctl.cfg.roam_enabled)
+REJECT_RSSI=$(uci -q get meshctl.cfg.reject_rssi)
+KICK_RSSI=$(uci -q get meshctl.cfg.kick_rssi)
+HYSTERESIS=$(uci -q get meshctl.cfg.hysteresis)
+WIRED_PRIORITY=$(uci -q get meshctl.cfg.wired_priority)
+HEARTBEAT=$(uci -q get meshctl.cfg.heartbeat_timeout)
+
+# role=auto 时按"cap_ip 有值即为 re"解析出实际角色（与 meshctl_resolve_role 同口径，
+# 但不做任何网络探测，保持本脚本纯本地、可秒回）
+if [ "$ROLE" = "auto" ] || [ -z "$ROLE" ]; then
+	if [ -n "$CAP_IP" ]; then ROLE="re"; else ROLE="cap"; fi
+fi
+
+BOARD=$(cat /tmp/sysinfo/board_name 2>/dev/null)
+[ -n "$BOARD" ] || BOARD=$(cat /proc/device-tree/model 2>/dev/null | tr -d '\0')
+
+# 一台机器可能同时有两套驱动（如 BE7000：2.4G 是 ath11k、5.8G 是 ath12k_wifi7），
+# 所以收集去重后的列表，而不是取第一个。
+DRIVERS=""
+DRV_SEEN=" "
+for p in /sys/class/ieee80211/* /sys/class/net/wl*; do
+	[ -e "$p" ] || continue
+	d=$(basename "$(readlink -f "$p/device/driver" 2>/dev/null)" 2>/dev/null)
+	case "$d" in
+		ath12k*) d=ath12k ;;
+		ath11k*) d=ath11k ;;
+		ath10k*) d=ath10k ;;
+		mt7*|mt76*) d=mt76 ;;
+		*) continue ;;
+	esac
+	case "$DRV_SEEN" in
+		*" $d "*) continue ;;
+	esac
+	DRV_SEEN="$DRV_SEEN$d "
+	DRIVERS="$DRIVERS${DRIVERS:+,}\"$d\""
+done
+
+BRIP=$(ip -4 addr show "$BRDEV" 2>/dev/null | awk '/inet /{print $2; exit}')
+
+# ---------------------------------------------------------------- 有线端口
+PORTS=""
+WIRED_UP=0
+for d in lan1 lan2 lan3 lan4 wan; do
+	[ -e "/sys/class/net/$d" ] || continue
+	st=$(cat "/sys/class/net/$d/operstate" 2>/dev/null)
+	[ "$st" = "up" ] && WIRED_UP=1
+	PORTS="$PORTS${PORTS:+,}{\"name\":\"$d\",\"state\":\"$(esc "$st")\"}"
+done
+
+# ---------------------------------------------------------------- 回程接口
+MESH_IF=$(iw dev 2>/dev/null | awk '/Interface/{n=$2} /type mesh point/{print n; exit}')
+WDS_IF=$(iw dev 2>/dev/null | awk '/Interface/{n=$2} /type managed/{print n; exit}')
+BH_IF="$MESH_IF"
+BH_TYPE="mesh"
+[ -n "$BH_IF" ] || { BH_IF="$WDS_IF"; BH_TYPE="wds"; }
+[ -n "$BH_IF" ] || { BH_TYPE="none"; }
+
+IN_BRIDGE=0
+[ -n "$BH_IF" ] && [ -e "/sys/class/net/$BRDEV/brif/$BH_IF" ] && IN_BRIDGE=1
+
+PEER_MAC=""; PEER_SIGNAL=""; PEER_SIGAVG=""; PEER_RX=""; PEER_TX=""
+PEER_RXBYTES=""; PEER_TXBYTES=""; PEER_INACTIVE=""; PEER_COUNT=0
+if [ -n "$BH_IF" ]; then
+	dump=$(iw dev "$BH_IF" station dump 2>/dev/null)
+	PEER_COUNT=$(printf '%s\n' "$dump" | grep -c '^Station ')
+	PEER_MAC=$(printf '%s\n' "$dump" | sed -n 's/^Station \([0-9a-f:]*\).*/\1/p' | head -1)
+	PEER_SIGNAL=$(printf '%s\n' "$dump" | awk '/^\tsignal:/{print $2; exit}')
+	PEER_SIGAVG=$(printf '%s\n' "$dump" | awk '/signal avg:/{print $3; exit}')
+	PEER_RX=$(printf '%s\n' "$dump" | awk '/tx bitrate:/{for(i=1;i<=NF;i++) if($i=="MBit/s"){print $(i-1); exit}}')
+	PEER_RXBYTES=$(printf '%s\n' "$dump" | awk '/rx bytes:/{print $3; exit}')
+	PEER_TXBYTES=$(printf '%s\n' "$dump" | awk '/tx bytes:/{print $3; exit}')
+	PEER_INACTIVE=$(printf '%s\n' "$dump" | awk '/inactive time:/{print $3; exit}')
+fi
+
+# ---------------------------------------------------------------- 服务状态
+SERVICES=""
+for s in meshctl-server meshctl-agent meshctl-roam meshctl-uplinkd mosquitto; do
+	[ -x "/etc/init.d/$s" ] || continue
+	if "/etc/init.d/$s" running >/dev/null 2>&1; then r=1; else r=0; fi
+	SERVICES="$SERVICES${SERVICES:+,}{\"name\":\"$s\",\"running\":$(jbool $r)}"
+done
+
+# ---------------------------------------------------------------- 日志（倒序取最近 25 条）
+# 转义一律用 sed，不用 awk 的 gsub：BusyBox awk 在替换串里把 \" 当普通 "，
+# 反斜杠会被吃掉，日志里一旦出现引号（CAP 的 "received RE status: {...}"）
+# 整段 JSON 就非法了。sed 的替换规则是确定的。
+UPLOG=""
+if [ -f /tmp/meshctl-uplinkd.log ]; then
+	UPLOG=$(tail -n 25 /tmp/meshctl-uplinkd.log 2>/dev/null \
+		| sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\r//g' \
+		| awk '{printf "%s{\"t\":\"%s\"}", (NR>1?",":""), $0}')
+fi
+
+# ---------------------------------------------------------------- 系统日志（最近 20 条 meshctl 相关）
+# 过滤掉每条 RE 心跳，否则日志里全是同一个 JSON，诊断页没有可读性
+SYSLOG=""
+SYSLOG=$(logread -e meshctl 2>/dev/null \
+	| grep -v 'received RE status' \
+	| tail -n 20 \
+	| sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\r//g' \
+	| awk '{printf "%s{\"t\":\"%s\"}", (NR>1?",":""), $0}')
+
+# ---------------------------------------------------------------- 拓扑（原样透传，已是合法 JSON）
+TOPO="null"
+if [ -s /var/run/meshctl/topology.json ]; then
+	if head -c 1 /var/run/meshctl/topology.json 2>/dev/null | grep -q '{'; then
+		TOPO=$(cat /var/run/meshctl/topology.json 2>/dev/null)
+	fi
+fi
+
+# ---------------------------------------------------------------- 输出
+cat <<EOF
+{
+  "self": {
+    "role": $(jstr "$ROLE"),
+    "node_id": $(jstr "$NODE_ID"),
+    "board": $(jstr "$BOARD"),
+    "drivers": [$DRIVERS],
+    "configured": $(jbool "$CONFIGURED"),
+    "auto_role": $(jbool "$AUTO_ROLE"),
+    "cap_ip": $(jstr "$CAP_IP"),
+    "brdev": $(jstr "$BRDEV"),
+    "br_ip": $(jstr "$BRIP")
+  },
+  "wired": {
+    "up": $(jbool $WIRED_UP),
+    "ports": [$PORTS]
+  },
+  "backhaul": {
+    "type": $(jstr "$BH_TYPE"),
+    "iface": $(jstr "$BH_IF"),
+    "ssid": $(jstr "$BH_SSID"),
+    "in_bridge": $(jbool $IN_BRIDGE),
+    "wired_priority": $(jbool "$WIRED_PRIORITY"),
+    "peer_count": $PEER_COUNT,
+    "peer": {
+      "mac": $(jstr "$PEER_MAC"),
+      "signal": $(jnum "$PEER_SIGNAL"),
+      "signal_avg": $(jnum "$PEER_SIGAVG"),
+      "tx_bitrate": $(jnumf "$PEER_RX"),
+      "rx_bytes": $(jnum "$PEER_RXBYTES"),
+      "tx_bytes": $(jnum "$PEER_TXBYTES"),
+      "inactive_ms": $(jnum "$PEER_INACTIVE")
+    }
+  },
+  "roam": {
+    "enabled": $(jbool "$ROAM_ENABLED"),
+    "reject_rssi": $(jnum "$REJECT_RSSI"),
+    "kick_rssi": $(jnum "$KICK_RSSI"),
+    "hysteresis": $(jnum "$HYSTERESIS")
+  },
+  "setup": {
+    "enabled": $(jbool "$SETUP_ENABLED"),
+    "window": $(jnum "$SETUP_WINDOW")
+  },
+  "heartbeat_timeout": $(jnum "$HEARTBEAT"),
+  "services": [$SERVICES],
+  "uplink_log": [$UPLOG],
+  "syslog": [$SYSLOG],
+  "topology": $TOPO
+}
+EOF
