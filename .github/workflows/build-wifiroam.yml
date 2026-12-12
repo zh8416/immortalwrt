@@ -5,6 +5,11 @@ name: 3 - 编译 wifiroam 组网插件
 # 产物只发 Artifacts，不改固件。
 
 on:
+  # workflow_dispatch 要求文件存在于默认分支，这里用 push 触发（改本文件即编译）
+  push:
+    paths:
+      - '.github/workflows/build-wifiroam.yml'
+      - 'package/wifiroam-plugin/**'
   workflow_dispatch:
     inputs:
       ref:
