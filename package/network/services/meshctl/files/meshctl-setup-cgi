@@ -334,8 +334,10 @@ join_network() {
 }
 
 # ---- 路由 ----
-action="home"
-if [ "${REQUEST_METHOD:-GET}" = "POST" ]; then
+# 关键：GET 只显示表单/页面，POST 才执行动作。
+# 旧版不区分，GET ?action=create 会带着空参数进 create_network 直接报"提交失败"。
+method="${REQUEST_METHOD:-GET}"
+if [ "$method" = "POST" ]; then
     body=$(read_post)
     action=$(get_field "$body" action)
     ssid=$(urldecode "$(get_field "$body" ssid)")
@@ -352,6 +354,30 @@ else
     [ -n "$action" ] || action="home"
 fi
 
+if [ "$method" = "GET" ]; then
+    case "$action" in
+        create) show_create_form ;;
+        join)   show_join_form ;;
+        status)
+            if [ -f "$SETUP_STATE" ] && grep -q '^done' "$SETUP_STATE"; then
+                html_header
+                echo '<h1>设置完成</h1><div class="msg ok">设备已完成首次设置，可关闭本窗口。</div>'
+                html_footer
+            elif [ -f "$SETUP_STATE" ] && grep -q '^failed' "$SETUP_STATE"; then
+                html_header
+                echo '<h1>未能完成</h1><div class="msg err">连接超时，请返回重试并确认主路由 WiFi 信息正确。</div>'
+                echo '<p><a href="/cgi-bin/setup">← 返回首页</a></p>'
+                html_footer
+            else
+                show_status
+            fi
+            ;;
+        home|*) show_home ;;
+    esac
+    exit 0
+fi
+
+# POST：执行动作
 case "$action" in
     create)
         if create_network "$lan_ip" "$dhcp_start" "$dhcp_limit" "$ssid2" "$key2" "$ssid5" "$key5"; then show_status; else
@@ -369,21 +395,7 @@ case "$action" in
             html_footer
         fi
         ;;
-    status)
-        if [ -f "$SETUP_STATE" ] && grep -q '^done' "$SETUP_STATE"; then
-            html_header
-            echo '<h1>设置完成</h1><div class="msg ok">设备已完成首次设置，可关闭本窗口。</div>'
-            html_footer
-        elif [ -f "$SETUP_STATE" ] && grep -q '^failed' "$SETUP_STATE"; then
-            html_header
-            echo '<h1>未能完成</h1><div class="msg err">连接超时，请返回重试并确认主路由 WiFi 信息正确。</div>'
-            echo '<p><a href="/cgi-bin/setup">← 返回首页</a></p>'
-            html_footer
-        else
-            show_status
-        fi
-        ;;
-    home|*)
+    *)
         show_home
         ;;
 esac

@@ -71,22 +71,36 @@ setup_network_start() {
 
     ifup "$SETUP_INTERFACE" >/dev/null 2>&1
 
-    # dnsmasq 独立实例：只监听 br-setup，发 192.168.5.50-150，自带 DNS 转发
+    # 防火墙：把 setup 接口加进 lan zone，否则默认 policy drop 会拦掉
+    # 手机的 DHCP discover（目的端口 67），表现为"连上 WiFi 但拿不到 IP"
+    # （2026-12-13 实机：br-setup 不在任何 zone，DHCP 全被丢）。
+    if [ -n "$(uci -q get firewall.@zone[0])" ]; then
+        # 去重：setupd 可能多次重启，add_list 会重复追加，先检查是否已存在
+        local _fwnets=" $(uci -q get firewall.@zone[0].network)"
+        case "$_fwnets" in
+            *" $SETUP_INTERFACE "*) : ;;
+            *) uci -q add_list firewall.@zone[0].network="$SETUP_INTERFACE" 2>/dev/null ;;
+        esac
+        uci commit firewall
+        /etc/init.d/firewall reload >/dev/null 2>&1
+    fi
+
+    # dnsmasq 独立实例：只监听 br-setup，发 192.168.5.50-150。
+    # 端口冲突处理：主 dnsmasq 已绑 0.0.0.0:67，独立实例再绑会 "Address in use"
+    # 起不来。配网期主 LAN 的 DHCP 不是重点（设备还没入网），所以配网窗口
+    # 内临时停主 dnsmasq，让独立实例独占 67；窗口结束/配网完成再恢复。
     mkdir -p /var/run/meshctl-setup-dnsmasq
     cat > "$DNSMASQ_CFG" <<EOF
 interface=$SETUP_AP_NET
-listen-address=$SETUP_IP
-bind-interfaces
-dhcp-range=192.168.5.50,192.168.5.150,12h
+port=0
+dhcp-range=192.168.5.50,192.168.5.150,255.255.255.0,12h
 dhcp-option=3,$SETUP_IP
 dhcp-option=6,$SETUP_IP
-server=8.8.8.8
-server=114.114.114.114
-port=0
-conf-dir=/var/run/meshctl-setup-dnsmasq
 pid-file=/var/run/meshctl-setup-dnsmasq.pid
 EOF
-    dnsmasq -C "$DNSMASQ_CFG" >/dev/null 2>&1 && log "setup dnsmasq started on $SETUP_AP_NET"
+    /etc/init.d/dnsmasq stop >/dev/null 2>&1
+    sleep 1
+    dnsmasq -C "$DNSMASQ_CFG" >/dev/null 2>&1 && log "setup dnsmasq started on $SETUP_AP_NET (main dhcp paused)"
 }
 
 # ---- 开放配网 AP + 临时 station ----
@@ -142,15 +156,13 @@ setup_2g_radio() {
 
 # ---- 本地配网页面（独立 uhttpd + CGI）----
 setup_web_start() {
-    cat > "$UHTTPD_CFG" <<EOF
-cgi_prefix /cgi-bin
-script_timeout 60
-network_timeout 30
-home /www/meshctl-setup
-EOF
     mkdir -p /www/meshctl-setup/cgi-bin
-    # -f 前台会被 init 当作长进程；这里让它后台跑，用 nohup 风格放后台
-    uhttpd -c "$UHTTPD_CFG" -p "$SETUP_IP:$CGI_PORT" >/dev/null 2>&1 &
+    # 关键：uhttpd 不认配置文件里的 home 项，docroot 必须用 -h 命令行参数指定。
+    # 旧版写 home /www/meshctl-setup 被忽略，docroot 退到 /，访问根路径出的是
+    # 文件系统目录列表而不是引导页（2026-12-13 实机）。
+    # -x /cgi-bin 启用 CGI，-p 只监听配网 IP 避开主 uhttpd 的 0.0.0.0:80。
+    uhttpd -h /www/meshctl-setup -x /cgi-bin -t 60 -T 30 \
+        -p "$SETUP_IP:$CGI_PORT" >/dev/null 2>&1 &
     echo $! > /var/run/uhttpd-meshctl-setup.pid
     log "setup web started at http://$SETUP_IP:$CGI_PORT/"
 }
@@ -170,6 +182,23 @@ kill_by_cmdline() {
 setup_web_stop() {
     kill $(cat /var/run/uhttpd-meshctl-setup.pid 2>/dev/null) >/dev/null 2>&1
     kill_by_cmdline "$UHTTPD_CFG"
+}
+
+# 配网期临时停掉的主 dnsmasq / 改动的防火墙，窗口结束要恢复，
+# 否则配网结束后 LAN 没有 DHCP、setup 接口还挂在 firewall 里。
+setup_restore_main() {
+    /etc/init.d/dnsmasq start >/dev/null 2>&1
+    # 从 firewall lan zone 移除 setup 接口（如果还在）
+    if [ -n "$(uci -q get firewall.@zone[0])" ]; then
+        local nets nets_new=""
+        nets=$(uci -q get firewall.@zone[0].network)
+        for n in $nets; do
+            [ "$n" != "$SETUP_INTERFACE" ] && nets_new="$nets_new $n"
+        done
+        uci -q set firewall.@zone[0].network="$(echo $nets_new)"
+        uci commit firewall
+        /etc/init.d/firewall reload >/dev/null 2>&1
+    fi
 }
 
 # ---- 收尾：配网成功后清理临时配置 ----
@@ -205,6 +234,7 @@ setup_cleanup() {
     fi
     [ -n "$radio" ] && wifi reload "$radio" >/dev/null 2>&1
     ifup lan >/dev/null 2>&1
+    setup_restore_main
 
     meshctl_mark_configured
     rm -f "$SETUP_STATE"
@@ -228,12 +258,16 @@ setupd_main() {
             setup_cleanup
             return 0
         fi
-        # 超时：关闭配网窗口，但保留 configured=0 以便下次能重试（如重启）
+        # 超时：关闭配网窗口，停掉 helper 并恢复主服务。
+        # 注意：这里 return 0 后 procd 会 respawn 重开窗口（configured 仍为 0），
+        # 这是有意为之——用户可能没配完就超时，重启/重开窗口给重试机会。
+        # 但每次重开都会重新停主 dnsmasq，所以恢复逻辑必须可靠。
         if [ $(date +%s) -ge "$deadline" ]; then
-            log "setup window expired (${window}s), stopping helpers"
+            log "setup window expired (${window}s), stopping helpers, restoring main services"
             setup_web_stop
             kill $(cat /var/run/meshctl-setup-dnsmasq.pid 2>/dev/null) >/dev/null 2>&1
             kill_by_cmdline "$DNSMASQ_CFG"
+            setup_restore_main
             return 0
         fi
         sleep 2
