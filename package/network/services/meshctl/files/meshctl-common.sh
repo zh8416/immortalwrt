@@ -156,13 +156,24 @@ meshctl_ensure_mesh_iface() {
     drv=$(meshctl_detect_wifi_driver)
     [ "$drv" = "ath11k" ] && return 0
 
-    # 选 5g radio：优先固定信道(149~177, 非 DFS 更稳)，否则退回第一个 5g
+    # 选 5g radio：优先选没有 AP 的 radio（避免同 radio AP+mesh 冲突）
+    # BE10000 有 radio0/radio1 两个 5G，radio0 跑 AP，radio1 应该跑 mesh
+    # ath12k 驱动不支持同 radio 上 AP+mesh point 共存，会报 mesh join error=-16
+    local has_ap=0
     for radio in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-device$/\1/p"); do
         [ "$(uci -q get wireless.$radio.band)" = "5g" ] || continue
         [ -z "$first_5g" ] && first_5g="$radio"
+        # 检查这个 radio 是否已经有 AP 接口
+        has_ap=0
+        for sec in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-iface$/\1/p"); do
+            [ "$(uci -q get wireless.$sec.device)" = "$radio" ] || continue
+            [ "$(uci -q get wireless.$sec.mode)" = "ap" ] && { has_ap=1; break; }
+        done
+        # 如果没有 AP，优先选这个 radio 作为 mesh radio
+        [ "$has_ap" = "0" ] && { mesh_radio="$radio"; break; }
         ch=$(uci -q get wireless.$radio.channel)
         case "$ch" in
-            149|153|157|161|165|169|173|177) mesh_radio="$radio"; break ;;
+            149|153|157|161|165|169|173|177) [ -z "$mesh_radio" ] && mesh_radio="$radio" ;;
         esac
     done
     [ -z "$mesh_radio" ] && mesh_radio="$first_5g"
