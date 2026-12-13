@@ -281,9 +281,18 @@ create_network() {
     uci -q set dhcp.lan.leasetime='12h'
     uci commit dhcp
 
-    # root 管理密码：留空则不设（保持 root 无密码）。用 passwd 写入。
+    # root 管理密码：留空则不设（保持 root 无密码）。
+    # 修复（2026-12-13 实机）：busybox 精简版无 chpasswd，改用 openssl passwd 生成
+    # SHA-512 crypt hash 后直接写 /etc/shadow。依赖 openssl-util 包（Makefile 已加）。
     if [ -n "$root_pass" ]; then
-        echo "root:$root_pass" | chpasswd 2>/dev/null && log "root password set"
+        local _hash
+        _hash=$(openssl passwd -6 "$root_pass" 2>/dev/null)
+        if [ -n "$_hash" ]; then
+            sed -i "s|^root:[^:]*:|root:${_hash}:|" /etc/shadow
+            log "root password set via openssl"
+        else
+            log "root password skipped: openssl passwd unavailable"
+        fi
     fi
 
     # WiFi：按 band 逐个改 default_radioX 的 SSID/密码/信道，不碰 mesh 接口。
@@ -312,7 +321,15 @@ create_network() {
                 uci -q set wireless.$sec.key="$key5"
                 uci -q set wireless.$sec.encryption='psk2+ccmp'
                 uci -q set wireless.$sec.disabled='0'
-                [ -n "$ch5" ] && [ "$ch5" != "auto" ] && uci -q set wireless.$r.channel="$ch5"
+                # 信道分配：第一个 5G radio 用用户指定信道（或 auto），
+                # 第二个及之后固定在 149（U-NII-3 高频段，不与低频段冲突）。
+                # 修复（2026-12-13 实机 BE10000）：radio0 用 ch36+160MHz 时，
+                # radio1 若也用 ch36+80MHz 会频段重叠导致 CHANNEL_BANDWIDTH_MISMATCH。
+                if [ -n "$ch5" ] && [ "$ch5" != "auto" ]; then
+                    local _ch="$ch5"
+                    [ $r5_idx -gt 1 ] && _ch="149"
+                    uci -q set wireless.$r.channel="$_ch"
+                fi
                 ;;
         esac
     done
