@@ -8,6 +8,12 @@ name: mesh - 四机型编译（仅 none，单文件上传）
 #   - 不拉取上游、不发 Release，仅 artifacts。
 on:
   workflow_dispatch:
+    inputs:
+      build_ref:
+        description: '要编译的分支（默认触发分支；从 owrt 触发时填 owrt-mesh）'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -25,8 +31,10 @@ jobs:
       matrix: ${{ steps.group.outputs.matrix }}
       devices_label: ${{ steps.group.outputs.label }}
     steps:
-      - name: Checkout current branch
+      - name: Checkout build ref
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.build_ref != '' && inputs.build_ref || github.ref_name }}
 
       - name: Verify config file
         run: |
@@ -73,9 +81,10 @@ jobs:
         id: start_time
         run: echo "start_ts=$(date +%s)" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout current branch
+      - name: Checkout build ref
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.build_ref != '' && inputs.build_ref || github.ref_name }}
           fetch-depth: 0
 
       - name: Cache source downloads (dl/)
