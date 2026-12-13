@@ -313,7 +313,20 @@ step "meshctl-server restart"
 /etc/init.d/meshctl-server restart >/dev/null 2>&1
 step "server restarted, stopping setupd"
 # 收尾：停 setupd、删 setup AP/sta、恢复主 dnsmasq、从防火墙移除 setup、标记 configured
-/etc/init.d/meshctl-setupd stop >/dev/null 2>&1
+#
+# 关键（2026-12-13 实机 BE10000@192.168.8.1）：不能用 /etc/init.d/meshctl-setupd stop！
+# rc.common 的 stop() 会 procd 杀掉整个进程组（killall -grp），而本脚本是
+# setsid 的新会话、父进程 ppid=1，setupd stop 时 procd 的 killall 模式匹配
+# 会把同组进程一起带走——实测脚本停在 stop 之后，删 setup AP/标记 configured
+# 全部没执行，手机一直连着 setup WiFi、configured 停在 0。
+# 正确做法：按 cmdline 精确 kill 进程，再清 procd 的启用状态（disable 只改
+# 软链接，不碰进程，安全）。
+for p in /proc/[0-9]*; do
+    c=\$(tr '\0' ' ' < "\$p/cmdline" 2>/dev/null)
+    case "\$c" in
+        */usr/sbin/meshctl-setupd*) kill "\${p#/proc/}" >/dev/null 2>&1 ;;
+    esac
+done
 /etc/init.d/meshctl-setupd disable >/dev/null 2>&1
 for p in /proc/[0-9]*; do
     c=\$(tr '\0' ' ' < "\$p/cmdline" 2>/dev/null)
