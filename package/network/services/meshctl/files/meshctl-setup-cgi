@@ -416,7 +416,6 @@ create_network() {
                     ch5="$ch5_2"
                 fi
                 [ -n "$ssid5_eff" ] || ssid5_eff="OWRT-5G"
-                [ $r5_idx -gt 1 ] && case "$ssid5_eff" in *"-2"|*"-3") ;; *) ssid5_eff="${ssid5_eff}-${r5_idx}" ;; esac
                 uci -q set wireless.$sec.ssid="$ssid5_eff"
                 uci -q set wireless.$sec.key="$key5"
                 uci -q set wireless.$sec.encryption='psk2+ccmp'
