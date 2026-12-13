@@ -45,6 +45,14 @@ PEER_TIMEOUT=45        # mesh 在桥内但对端为 0 持续多少秒后重建�
 # 纯有线节点（ath11k 等）：只做地址自愈，完全不碰无线/桥成员
 BACKHAUL_ENABLED=$(uci -q get meshctl.cfg.backhaul_enabled)
 [ -n "$BACKHAUL_ENABLED" ] || BACKHAUL_ENABLED=1
+# 回程偏好：mesh（默认，无线 mesh 优先）/ wired（有线优先）。
+# 2026-12-13 实机：RE 插着"电脑网线"（下挂终端，非上游）时，旧的 wired_up 只看
+# LAN 口 operstate=up 就把 mesh 踢出桥，导致 mesh ESTAB 却无数据面。mesh 模式下
+# 只有在"真上游 CAP 出现在有线口"时才踢 mesh 防环（见 cap_is_on_wire）。
+BACKHAUL_MODE=$(uci -q get meshctl.cfg.backhaul_mode)
+[ -n "$BACKHAUL_MODE" ] || BACKHAUL_MODE="mesh"
+CAP_IP=$(uci -q get meshctl.cfg.cap_ip)
+[ -n "$CAP_IP" ] || CAP_IP="192.168.1.1"
 # 兜底地址：连续自愈失败时挂上，保证还能 SSH 进去排查；DHCP 恢复后自动移除。
 # CAP 的 DHCP 池是 .100~.249，所以取 .250。
 # 必须用 /24 而不是 /32：地址被删掉时 192.168.1.0/24 的直连路由会一起消失，
@@ -143,6 +151,35 @@ wired_up() {
     return 1
 }
 
+# 判断"真上游走有线"——即 CAP 的 MAC 是从某个有线 LAN 口学来的。
+# 借鉴 wifiroam detect_uplink：不能只看 LAN 口 operstate，因为下挂的电脑网线
+# 也是 up。真正的有线回程，CAP 会作为二层邻居出现在 lan 口的 fdb 里。
+# CAP 的 br-lan MAC 用其管理 IP 的 ARP 反查；CAP MAC 学在 mesh 口 = 无线回程，
+# 学在 lan* 口 = 有线回程。查不到（开机早期）时返回 1 = 不是有线回程，让
+# mesh 留在桥里等待，避免误踢。
+cap_mac_on_wire() {
+    local cap_mac=""
+    cap_mac=$(ip neigh show "$CAP_IP" 2>/dev/null | awk '{print $5; exit}')
+    [ -z "$cap_mac" ] || [ "$cap_mac" = "00:00:00:00:00:00" ] && return 1
+    local port
+    for port in $(br fdb show br-lan 2>/dev/null | grep -i "$cap_mac" | awk '{print $3}'); do
+        case "$port" in
+            lan*|eth*|sw*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# 是否应该把 mesh 踢出桥（有线回程在位，需要无线回程让位防环）。
+# wired 模式：沿用旧逻辑（任一 LAN 口 up 即让位）。
+# mesh 模式（默认）：只有 CAP MAC 确实学在有线口上才让位——插电脑/终端的口
+# 虽然 up，但 CAP 不在那侧，mesh 必须留在桥里，否则数据面断（2026-12-13 坑）。
+wired_backhaul_active() {
+    [ "$BACKHAUL_MODE" = "wired" ] && { wired_up; return $?; }
+    wired_up || return 1
+    cap_mac_on_wire
+}
+
 in_bridge() { [ -n "$MESH_IF" ] && [ -e "/sys/class/net/$BR/brif/$MESH_IF" ]; }
 
 # mesh 对端数量（0 = 没连上 CAP）
@@ -176,18 +213,18 @@ while true; do
 
     if [ "$BACKHAUL_ENABLED" = "0" ]; then
         : # 纯有线节点：跳过所有 mesh/桥成员操作，仅保留下面的地址自愈
-    elif wired_up; then
-        # 有线在位：mesh 必须离开桥
+    elif wired_backhaul_active; then
+        # 真上游走有线：mesh 必须离开桥（防环）
         if in_bridge; then
             brctl delif "$BR" "$MESH_IF" 2>/dev/null
             if in_bridge; then
                 log "ERROR: delif $MESH_IF failed"
             else
-                log "wired up -> delif $MESH_IF (loop broken)"
+                log "wired backhaul active -> delif $MESH_IF (loop broken)"
             fi
         fi
     else
-        # 有线断开：mesh 必须回到桥
+        # 无真上游走有线（有线断开 / 只有下挂终端 / 上游 CAP 在 mesh 侧）：mesh 必须回到桥
         if [ -z "$MESH_IF" ] || [ ! -e "/sys/class/net/$MESH_IF" ]; then
             now=$(date +%s)
             if [ $((now - last_wifi_try)) -ge $WIFI_RETRY_GAP ]; then
@@ -198,7 +235,7 @@ while true; do
         elif ! in_bridge; then
             brctl addif "$BR" "$MESH_IF" 2>/dev/null
             if in_bridge; then
-                log "wired down -> addif $MESH_IF"
+                log "no wired backhaul -> addif $MESH_IF"
                 hairpin_off
             else
                 log "ERROR: addif $MESH_IF failed"

@@ -426,10 +426,31 @@ create_network() {
                 ;;
         esac
     done
+
+    # 2026-12-13 实机定稿：ath12k 不支持同一 radio 上 AP + mesh point 共存
+    # （否则 mesh join error=-16）。BE10000 有 radio0/radio1 两个 5G，若两个都
+    # 配成 AP 就没有空闲 radio，ensure_mesh_iface 只能退回 radio0 与 AP 冲突。
+    # 这里把最后一个 5G radio 的 AP 禁用，留给 802.11s 回程专用——即
+    # "radio0 跑 5G AP + radio1 跑 mesh" 的组合（此前热修验证此组合 peer ESTAB、
+    # 数据面 0% 丢包）。仅当 5G radio >= 2 时才这么做，单 5G 机型保持原样。
+    local last_5g=""
+    for r in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-device$/\1/p"); do
+        [ "$(uci -q get wireless.$r.band)" = "5g" ] && last_5g="$r"
+    done
+    if [ -n "$last_5g" ] && [ "$r5_idx" -ge 2 ]; then
+        uci -q set wireless.default_$last_5g.disabled='1'
+        log "reserved $last_5g (5G-2) for mesh backhaul, AP disabled to avoid ath12k AP+mesh conflict"
+    fi
     uci commit wireless
 
     # mesh 密钥：全新 CAP 由 defaults 已随机生成；这里再兜底确保非空
     meshctl_backhaul_key >/dev/null 2>&1
+    # 把 mesh_bh 迁到刚腾出的空闲 5G radio（defaults 首启时可能绑在有 AP 的
+    # radio0 上；不迁就仍会 ath12k AP+mesh 冲突 -> join error=-16）。
+    # role=cap: 建 network=lan + 立即启用；信道/带宽走 backhaul_* 默认 149/EHT80。
+    meshctl_ensure_mesh_iface "cap" >/dev/null 2>&1
+    uci commit wireless
+    log "mesh_bh migrated to $(uci -q get wireless.mesh_bh.device) for CAP backhaul"
 
     # 收尾策略（2026-12-13 实机定稿：保存后重启生效）：
     # 之前几轮让收尾脚本在设备本地猛做 network reload / wifi reload / dnsmasq

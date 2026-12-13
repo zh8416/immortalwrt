@@ -163,13 +163,16 @@ meshctl_ensure_mesh_iface() {
     for radio in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-device$/\1/p"); do
         [ "$(uci -q get wireless.$radio.band)" = "5g" ] || continue
         [ -z "$first_5g" ] && first_5g="$radio"
-        # 检查这个 radio 是否已经有 AP 接口
+        # 检查这个 radio 是否已经有【启用的】AP 接口。
+        # disabled 的 AP 不算——双 5G 机型 create 时会禁用第二个 AP 把它留给 mesh。
         has_ap=0
         for sec in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-iface$/\1/p"); do
             [ "$(uci -q get wireless.$sec.device)" = "$radio" ] || continue
-            [ "$(uci -q get wireless.$sec.mode)" = "ap" ] && { has_ap=1; break; }
+            [ "$(uci -q get wireless.$sec.mode)" = "ap" ] || continue
+            [ "$(uci -q get wireless.$sec.disabled)" = "1" ] && continue
+            has_ap=1; break
         done
-        # 如果没有 AP，优先选这个 radio 作为 mesh radio
+        # 如果没有启用的 AP，优先选这个 radio 作为 mesh radio
         [ "$has_ap" = "0" ] && { mesh_radio="$radio"; break; }
         ch=$(uci -q get wireless.$radio.channel)
         case "$ch" in
@@ -198,11 +201,15 @@ meshctl_ensure_mesh_iface() {
 
     if [ -z "$(uci -q get wireless.mesh_bh)" ]; then
         uci -q set wireless.mesh_bh=wifi-iface
-        uci -q set wireless.mesh_bh.device="$mesh_radio"
         uci -q set wireless.mesh_bh.mode="mesh"
         uci -q set wireless.mesh_bh.mesh_fwding="0"
         meshctl_log "ensure_mesh: created wireless.mesh_bh on $mesh_radio role=$role"
     fi
+    # 关键（2026-12-13 实机）：mesh_bh 由 uci-defaults 首启建立，那时两个 5G
+    # radio 都还是 AP，可能绑在了有 AP 的 radio0 上（ath12k 报 join error=-16）。
+    # create 收尾禁用第二个 5G AP 后必须把 mesh 迁到这个空闲 radio——所以这里
+    # 无论 mesh_bh 是否已存在，都强制刷新 device 为选出的无 AP radio。
+    uci -q set wireless.mesh_bh.device="$mesh_radio"
 
     local key=$(meshctl_backhaul_key)
     local ssid=$(meshctl_backhaul_ssid)

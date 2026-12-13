@@ -174,7 +174,7 @@ setup_restore_main() {
 
 # ---- 收尾：配网成功后清理临时配置 ----
 setup_cleanup() {
-    log "cleanup: removing setup AP/sta, restoring LuCI"
+    log "cleanup: removing setup AP/sta, applying config via reboot"
     setup_web_stop
 
     local radio=$(setup_2g_radio)
@@ -213,13 +213,32 @@ setup_cleanup() {
     done
     uci -q commit wireless
 
-    [ -n "$radio" ] && wifi reload "$radio" >/dev/null 2>&1
-    ifup lan >/dev/null 2>&1
-    setup_restore_main
-
+    # ------------------------------------------------------------------
+    # 2026-12-13 实机定稿：join 收尾也改 reboot-to-apply（与 create 一致）。
+    # 之前在这里并发做 wifi reload / ifup lan / 恢复 LuCI，与 setupd/netifd
+    # respawn 抢着改网络，RE 会变成"mesh ESTAB 但无 IP、SSH 超时"的失联态
+    # （create 流程早已踩过同样的坑并靠 reboot 解决）。
+    # 现在收尾【只写 uci + 标记 configured + disable setupd + 延迟重启】。
+    # 重启时 configured=1 -> uci-defaults 不跑、setupd should_run 守卫直接退出、
+    # 所有服务（mesh/lan dhcp/uplinkd/agent）按新 uci 统一初始化，零并发竞争。
+    # 注意：这里【不做】wifi reload / ifup lan —— agent 在重启后会通过 MQTT
+    # 从 CAP 领到密钥+信道，uplinkd 按 mesh 回程把 mesh 加桥，br-lan 作为 dhcp
+    # client 经 mesh 从 CAP 拿 192.168.1.x，全链路在干净启动时一次成型。
     meshctl_mark_configured
     rm -f "$SETUP_STATE"
-    log "configured=1, role=$role, setup window permanently closed"
+    /etc/init.d/meshctl-setupd disable >/dev/null 2>&1
+    log "configured=1, role=$role -> rebooting in 8s to apply"
+
+    local REBOOT_SH="/tmp/meshctl-setup-reboot.sh"
+    cat > "$REBOOT_SH" <<'REBOOTEOF'
+#!/bin/sh
+sleep 8
+logger -t meshctl-setupd "setup cleanup: applying config via reboot"
+sync
+reboot
+REBOOTEOF
+    chmod +x "$REBOOT_SH"
+    start-stop-daemon -S -b -x "$REBOOT_SH" -m -p /var/run/meshctl-setup-reboot.pid >/dev/null 2>&1
 }
 
 # ---- 主循环 ----
