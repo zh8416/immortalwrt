@@ -35,14 +35,12 @@ SETUP_STATE="$STATE_DIR/setup.state"
 LOG_TAG="meshctl-setupd"
 
 SETUP_IP="192.168.5.1"
-SETUP_NET="192.168.5.0/24"
-SETUP_INTERFACE="setup"
-SETUP_AP_NET="br-setup"
+# join 场景的 station 网络（连主路由拿 IP）；create 场景不用
 SETUP_STA_NET="setup_sta"
-# 用 8080 避开系统默认 uhttpd 占用的 80 端口
-CGI_PORT="8080"
-UHTTPD_CFG="/var/run/meshctl-uhttpd.conf"
-DNSMASQ_CFG="/var/run/meshctl-setup-dnsmasq.conf"
+# 想法2A（2026-12-13）：初始化模式独占 80 端口显示引导页——新用户直接输 IP
+# 就进引导，不会看到 LuCI 登录页。配网期停主 uhttpd（LuCI），setup uhttpd
+# 用 80；收尾/超时恢复主 uhttpd 到 80。
+CGI_PORT="80"
 
 log() { logger -t "$LOG_TAG" "$*"; echo "$(date +%H:%M:%S) $*" >> "/tmp/$LOG_TAG.log"; }
 
@@ -55,77 +53,30 @@ should_run() {
     return 0
 }
 
-# ---- 配网网络：独立桥 + dnsmasq + uhttpd ----
+# ---- 配网网络：复用 br-lan + 主 dnsmasq + 独立 uhttpd ----
+# 设计（2026-12-13 定）：初始化模式 br-lan=192.168.5.1（uci-defaults 设好），
+# setup AP 直接挂 br-lan（network=lan），有线口和 setup WiFi 都在 192.168.5.x，
+# 统一访问 192.168.5.1 引导页。不再建独立 br-setup、不再起独立 dnsmasq 实例、
+# 不用停主 dnsmasq、不用动防火墙——大幅简化，也避免了桥 IP 冲突和端口争抢。
 setup_network_start() {
-    # 独立桥 br-setup，静态地址，与 br-lan 隔离
-    # 注意：必须用 set 创建【命名段】(network.setup)，不能用 uci add——
-    # add 生成匿名段(cfgXXXX)，后续按 network.setup 寻址会全部落空。
-    uci -q delete network.$SETUP_INTERFACE
-    uci -q set network.$SETUP_INTERFACE=interface
-    uci -q set network.$SETUP_INTERFACE.proto='static'
-    uci -q set network.$SETUP_INTERFACE.ipaddr="$SETUP_IP"
-    uci -q set network.$SETUP_INTERFACE.netmask='255.255.255.0'
-    uci -q set network.$SETUP_INTERFACE.type='bridge'
-    uci -q set network.$SETUP_INTERFACE.force_link='1'
-    uci commit network
-
-    ifup "$SETUP_INTERFACE" >/dev/null 2>&1
-
-    # 防火墙：把 setup 接口加进 lan zone，否则默认 policy drop 会拦掉
-    # 手机的 DHCP discover（目的端口 67），表现为"连上 WiFi 但拿不到 IP"
-    # （2026-12-13 实机：br-setup 不在任何 zone，DHCP 全被丢）。
-    if [ -n "$(uci -q get firewall.@zone[0])" ]; then
-        # 去重：setupd 可能多次重启，add_list 会重复追加，先检查是否已存在
-        local _fwnets=" $(uci -q get firewall.@zone[0].network)"
-        case "$_fwnets" in
-            *" $SETUP_INTERFACE "*) : ;;
-            *) uci -q add_list firewall.@zone[0].network="$SETUP_INTERFACE" 2>/dev/null ;;
-        esac
-        uci commit firewall
-        /etc/init.d/firewall reload >/dev/null 2>&1
+    # 初始化模式 br-lan 应已是 192.168.5.1（uci-defaults 设置）。确认并兜底：
+    if [ "$(uci -q get network.lan.ipaddr)" != "$SETUP_IP" ]; then
+        uci -q set network.lan.proto='static'
+        uci -q set network.lan.ipaddr="$SETUP_IP"
+        uci -q set network.lan.netmask='255.255.255.0'
+        uci commit network
+        ifup lan >/dev/null 2>&1
     fi
 
-    # dnsmasq 独立实例：只监听 br-setup，发 192.168.5.50-150。
-    # 端口冲突处理：主 dnsmasq 已绑 0.0.0.0:67，独立实例再绑会 "Address in use"
-    # 起不来。配网期主 LAN 的 DHCP 不是重点（设备还没入网），所以配网窗口
-    # 内临时停主 dnsmasq，让独立实例独占 67；窗口结束/配网完成再恢复。
-    #
-    # 关键（2026-12-13 实机）：/etc/init.d/dnsmasq stop 后 procd 可能立刻把主
-    # 实例 respawn 拉起来重新占 67，导致配网实例绑端口失败（&& 短路，连 log 都
-    # 不打印，配网窗口静默缺 DHCP）。所以 stop 后要轮询确认 67 真释放，配网实例
-    # 启动失败要重试，且禁掉主实例的 respawn 避免抢端口。
-    mkdir -p /var/run/meshctl-setup-dnsmasq
-    cat > "$DNSMASQ_CFG" <<EOF
-interface=$SETUP_AP_NET
-port=0
-dhcp-range=192.168.5.50,192.168.5.150,255.255.255.0,12h
-dhcp-option=3,$SETUP_IP
-dhcp-option=6,$SETUP_IP
-pid-file=/var/run/meshctl-setup-dnsmasq.pid
-EOF
-
-    # 停主 dnsmasq 并禁用其 procd 自动 respawn，防止它抢回 67 端口
-    /etc/init.d/dnsmasq stop >/dev/null 2>&1
-    /etc/init.d/dnsmasq disable >/dev/null 2>&1
-    # 轮询等待 67 端口真正释放（最多 5 秒）
-    local i=0
-    while [ $i -lt 10 ] && netstat -lnpu 2>/dev/null | grep -q ":67 "; do
-        sleep 0.5; i=$((i+1))
-        # procd 若把主实例拉起，再停一次
-        netstat -lnpu 2>/dev/null | grep -q ":67 " && /etc/init.d/dnsmasq stop >/dev/null 2>&1
-    done
-
-    # 启动配网实例，失败重试（最多 5 次）
-    local try=0
-    while [ $try -lt 5 ]; do
-        if dnsmasq -C "$DNSMASQ_CFG" >/dev/null 2>&1; then
-            log "setup dnsmasq started on $SETUP_AP_NET (main dhcp paused)"
-            break
-        fi
-        try=$((try+1))
-        sleep 1
-    done
-    [ $try -ge 5 ] && log "ERROR: setup dnsmasq failed to start after 5 tries"
+    # 主 dnsmasq 服务 br-lan：把 DHCP 池设成 192.168.5.50-150，网关/DNS 指向本机。
+    # 主 dnsmasq 本来就在跑、br-lan 本来就在 lan zone，无需停它、无需动防火墙。
+    uci -q set dhcp.lan.ignore='0'
+    uci -q set dhcp.lan.start='50'
+    uci -q set dhcp.lan.limit='100'
+    uci -q set dhcp.lan.leasetime='12h'
+    uci commit dhcp
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1
+    log "setup network ready: br-lan=$SETUP_IP, dhcp pool 192.168.5.50-150"
 }
 
 # ---- 开放配网 AP + 临时 station ----
@@ -138,12 +89,13 @@ setup_wifi_start() {
     local suffix=$(meshctl_node_id)
     local ssid="${ssid_prefix}${suffix:-$(cat /sys/class/net/br-lan/address 2>/dev/null | tr -d : | cut -c7-12)}"
 
-    # 开放配网 AP（挂在 br-setup）
+    # 开放配网 AP：直接挂 br-lan（network=lan），与有线口同网段 192.168.5.x，
+    # 有线/无线统一访问 192.168.5.1 引导页（初始化模式 br-lan=192.168.5.1）。
     uci -q delete wireless.setup_ap
     uci -q set wireless.setup_ap=wifi-iface
     uci -q set wireless.setup_ap.device="$radio"
     uci -q set wireless.setup_ap.mode='ap'
-    uci -q set wireless.setup_ap.network="$SETUP_INTERFACE"
+    uci -q set wireless.setup_ap.network='lan'
     uci -q set wireless.setup_ap.ssid="$ssid"
     uci -q set wireless.setup_ap.encryption='none'
     uci -q set wireless.setup_ap.disabled='0'
@@ -179,17 +131,19 @@ setup_2g_radio() {
     return 1
 }
 
-# ---- 本地配网页面（独立 uhttpd + CGI）----
+# ---- 本地配网页面（独立 uhttpd + CGI，独占 80 端口）----
 setup_web_start() {
     mkdir -p /www/meshctl-setup/cgi-bin
-    # 关键：uhttpd 不认配置文件里的 home 项，docroot 必须用 -h 命令行参数指定。
-    # 旧版写 home /www/meshctl-setup 被忽略，docroot 退到 /，访问根路径出的是
-    # 文件系统目录列表而不是引导页（2026-12-13 实机）。
-    # -x /cgi-bin 启用 CGI，-p 只监听配网 IP 避开主 uhttpd 的 0.0.0.0:80。
+    # 想法2A：配网期独占 80 端口，新用户输 IP 直接进引导页而不是 LuCI。
+    # 先停主 uhttpd（LuCI）释放 80，再起 setup uhttpd 监听 80。
+    # uhttpd 不认配置文件里的 home 项，docroot 必须用 -h 命令行参数指定
+    # （旧版写 home 被忽略，docroot 退到 /，根路径出目录列表——2026-12-13 实机）。
+    /etc/init.d/uhttpd stop >/dev/null 2>&1
+    sleep 1
     uhttpd -h /www/meshctl-setup -x /cgi-bin -t 60 -T 30 \
-        -p "$SETUP_IP:$CGI_PORT" >/dev/null 2>&1 &
+        -p "0.0.0.0:$CGI_PORT" >/dev/null 2>&1 &
     echo $! > /var/run/uhttpd-meshctl-setup.pid
-    log "setup web started at http://$SETUP_IP:$CGI_PORT/"
+    log "setup web started at http://$SETUP_IP/ (port 80, LuCI paused)"
 }
 
 # busybox 的 pkill 不支持 -f，且 ps 输出会按屏宽截断；沿用 /proc/*/cmdline 匹配
@@ -206,41 +160,29 @@ kill_by_cmdline() {
 
 setup_web_stop() {
     kill $(cat /var/run/uhttpd-meshctl-setup.pid 2>/dev/null) >/dev/null 2>&1
-    kill_by_cmdline "$UHTTPD_CFG"
+    # 兜底：按 docroot 特征匹配 setup uhttpd 进程（新设计用命令行 -h 指定 docroot，
+    # 不再写 UHTTPD_CFG 配置文件，所以不能再用配置文件名匹配）
+    kill_by_cmdline "/www/meshctl-setup"
 }
 
-# 配网期临时停掉的主 dnsmasq / 改动的防火墙，窗口结束要恢复，
-# 否则配网结束后 LAN 没有 DHCP、setup 接口还挂在 firewall 里。
+# 配网期临时停掉的主 uhttpd（LuCI），窗口结束要恢复到 80 端口。
+# 新设计下不再停主 dnsmasq、不再建 br-setup、不动防火墙，所以恢复只剩 uhttpd。
 setup_restore_main() {
-    # 配网期 disable 过主 dnsmasq，恢复时先 enable（让 procd respawn 生效）再 start
-    /etc/init.d/dnsmasq enable >/dev/null 2>&1
-    /etc/init.d/dnsmasq start >/dev/null 2>&1
-    # 从 firewall lan zone 移除 setup 接口（如果还在）
-    if [ -n "$(uci -q get firewall.@zone[0])" ]; then
-        local nets nets_new=""
-        nets=$(uci -q get firewall.@zone[0].network)
-        for n in $nets; do
-            [ "$n" != "$SETUP_INTERFACE" ] && nets_new="$nets_new $n"
-        done
-        uci -q set firewall.@zone[0].network="$(echo $nets_new)"
-        uci commit firewall
-        /etc/init.d/firewall reload >/dev/null 2>&1
-    fi
+    /etc/init.d/uhttpd start >/dev/null 2>&1
+    log "main uhttpd (LuCI) restored on port 80"
 }
 
 # ---- 收尾：配网成功后清理临时配置 ----
 setup_cleanup() {
-    log "cleanup: removing setup AP/sta, stopping helper services"
+    log "cleanup: removing setup AP/sta, restoring LuCI"
     setup_web_stop
-    kill $(cat /var/run/meshctl-setup-dnsmasq.pid 2>/dev/null) >/dev/null 2>&1
-    kill_by_cmdline "$DNSMASQ_CFG"
 
     local radio=$(setup_2g_radio)
     uci -q delete wireless.setup_ap
     uci -q delete wireless.setup_sta
     uci commit wireless
+    # setup_sta 是 join 场景的 station 网络；create 场景没用到，删掉无妨
     uci -q delete network.$SETUP_STA_NET
-    uci -q delete network.$SETUP_INTERFACE
     uci commit network
 
     local role=$(meshctl_resolve_role 2>/dev/null)
@@ -259,6 +201,18 @@ setup_cleanup() {
         uci commit dhcp
         meshctl_ensure_mesh_iface "re"
     fi
+
+    # 初始化模式禁用了默认业务 SSID（只留 setup AP），配网完成后恢复启用，
+    # 否则用户配完网搜不到自己的 WiFi。
+    for sec in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-iface$/\1/p"); do
+        [ "$(uci -q get wireless.$sec.mode)" = "ap" ] || continue
+        case "$(uci -q get wireless.$sec.ssid)" in
+            OWRT-Setup-*|owrt-mesh-bh*|wifiroam-bh*|MiMesh_*) continue ;;
+        esac
+        uci -q set wireless.$sec.disabled='0'
+    done
+    uci -q commit wireless
+
     [ -n "$radio" ] && wifi reload "$radio" >/dev/null 2>&1
     ifup lan >/dev/null 2>&1
     setup_restore_main
@@ -297,17 +251,14 @@ setupd_main() {
             setup_cleanup
             return 0
         fi
-        # 超时：关闭配网窗口，停掉 helper 并恢复主服务。
-        # 注意：return 0 后 procd 会 respawn 重开窗口（configured 仍为 0），
-        # 给用户重试机会。但频繁重建网络（停主 dnsmasq/建桥/reload wifi）容易
-        # 叠加出问题，所以超时后先冷静 60 秒再退出，让 procd 不要立刻重启。
+        # 超时：关闭配网窗口，停掉 setup web 并恢复 LuCI 到 80。
+        # return 0 后 procd 会 respawn 重开窗口（configured 仍为 0），给用户重试
+        # 机会；重启设备或长按 reset 也能重新进入初始化。超时后先冷静 60 秒再退出。
         if [ $(date +%s) -ge "$deadline" ]; then
-            log "setup window expired (${window}s), stopping helpers, restoring main services"
+            log "setup window expired (${window}s), stopping setup web, restoring LuCI"
             setup_web_stop
-            kill $(cat /var/run/meshctl-setup-dnsmasq.pid 2>/dev/null) >/dev/null 2>&1
-            kill_by_cmdline "$DNSMASQ_CFG"
             setup_restore_main
-            # 冷静期：避免 procd 立刻 respawn 导致网络反复重建
+            # 冷静期：避免 procd 立刻 respawn
             sleep 60
             return 0
         fi

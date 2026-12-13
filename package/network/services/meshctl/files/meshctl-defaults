@@ -23,6 +23,29 @@ case "$lan_ip" in
 		;;
 esac
 
+# ---------- 1.5 初始化模式：有线+无线统一进引导页 ----------
+# configured=0（全新未初始化）时，让有线和无线都指向 192.168.5.1 引导：
+#   - br-lan 设静态 192.168.5.1，电脑插网线即可访问引导页（不依赖 setup WiFi）
+#   - 默认 SSID（OWRT-Xiaomi-* 等）全部 disabled，只留 setup AP，
+#     用户搜 WiFi 只看到 OWRT-Setup-XXXX，不会误连预设网络
+# configured=1 时不改动（正常路由模式，LAN 由引导/默认配置决定）。
+# setupd 收尾会把 LAN 恢复成用户设置的地址、并启用默认 SSID。
+if [ "$(uci -q get meshctl.cfg.configured)" != "1" ]; then
+	uci -q set network.lan.proto='static'
+	uci -q set network.lan.ipaddr='192.168.5.1'
+	uci -q set network.lan.netmask='255.255.255.0'
+	uci -q commit network
+	# 禁用所有默认业务 SSID（只留 setup AP / mesh）
+	for sec in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-iface$/\1/p"); do
+		[ "$(uci -q get wireless.$sec.mode)" = "ap" ] || continue
+		case "$(uci -q get wireless.$sec.ssid)" in
+			OWRT-Setup-*|owrt-mesh-bh*|wifiroam-bh*|MiMesh_*) continue ;;
+		esac
+		uci -q set wireless.$sec.disabled='1'
+	done
+	uci -q commit wireless
+fi
+
 # ---------- 2. mosquitto 监听所有接口 ----------
 # OpenWrt 默认只监听 127.0.0.1，RE 连 CAP 会 Connection refused
 mkdir -p /etc/mosquitto
@@ -97,22 +120,32 @@ esac
 # - CAP 固定 192.168.1.1、开 DHCP 服务
 # - RE 改成 DHCP 客户端、关掉自己的 DHCP（否则三台都默认 192.168.1.1 且都发地址）
 # - RE 的 meshctl.cap_ip 指向 CAP，否则 agent 不会去订阅配置，永远领不到随机密钥
-if [ "$MESHCTL_ROLE" = "cap" ]; then
-	uci -q set network.lan.ipaddr='192.168.1.1'
-	uci -q set network.lan.netmask='255.255.255.0'
-	uci -q set dhcp.lan.ignore='0'
+#
+# 注意：初始化模式（configured=0）下 LAN 已由第 1.5 段设为 192.168.5.1（有线无线
+# 统一进引导），这里【不能】再覆盖成 192.168.1.1，否则初始化模式失效。所以
+# configured=0 时跳过 LAN 地址覆盖，只保留 RE 的 cap_ip（join 流程需要）。
+if [ "$(uci -q get meshctl.cfg.configured)" != "1" ]; then
+	# 初始化模式：LAN 保持 192.168.5.1（第 1.5 段已设），只补 RE 的 cap_ip
+	[ "$MESHCTL_ROLE" = "re" ] && uci -q set meshctl.cfg.cap_ip='192.168.1.1'
+	uci -q commit meshctl
 else
-	uci -q delete network.lan.ipaddr
-	uci -q delete network.lan.netmask
-	uci -q delete network.lan.gateway
-	uci -q delete network.lan.dns
-	uci -q set network.lan.proto='dhcp'
-	uci -q set dhcp.lan.ignore='1'
-	uci -q set meshctl.cfg.cap_ip='192.168.1.1'
+	if [ "$MESHCTL_ROLE" = "cap" ]; then
+		uci -q set network.lan.ipaddr='192.168.1.1'
+		uci -q set network.lan.netmask='255.255.255.0'
+		uci -q set dhcp.lan.ignore='0'
+	else
+		uci -q delete network.lan.ipaddr
+		uci -q delete network.lan.netmask
+		uci -q delete network.lan.gateway
+		uci -q delete network.lan.dns
+		uci -q set network.lan.proto='dhcp'
+		uci -q set dhcp.lan.ignore='1'
+		uci -q set meshctl.cfg.cap_ip='192.168.1.1'
+	fi
+	uci -q commit network
+	uci -q commit dhcp
+	uci -q commit meshctl
 fi
-uci -q commit network
-uci -q commit dhcp
-uci -q commit meshctl
 
 if [ -z "$(uci -q get wireless.mesh_bh)" ]; then
 	mesh_radio=""

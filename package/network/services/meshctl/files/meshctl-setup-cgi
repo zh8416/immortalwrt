@@ -92,20 +92,20 @@ EOF
 show_create_form() {
     html_header
     local lan_ip=$(uci -q get meshctl.cfg.setup_lan_ip)
-    [ -n "$lan_ip" ] || lan_ip=$(uci -q get network.lan.ipaddr)
     [ -n "$lan_ip" ] || lan_ip="192.168.1.1"
     local dhstart=$(uci -q get meshctl.cfg.setup_dhcp_start)
-    [ -n "$dhstart" ] || dhstart=$(uci -q get dhcp.lan.start)
     [ -n "$dhstart" ] || dhstart="100"
     local dhlimit=$(uci -q get meshctl.cfg.setup_dhcp_limit)
-    [ -n "$dhlimit" ] || dhlimit=$(uci -q get dhcp.lan.limit)
     [ -n "$dhlimit" ] || dhlimit="150"
     local ssid2=$(uci -q get meshctl.cfg.setup_ssid_2g)
-    [ -n "$ssid2" ] || ssid2=$(uci -q get wireless.default_radio2.ssid)
     [ -n "$ssid2" ] || ssid2="OWRT-2.4G"
+    local ch2=$(uci -q get meshctl.cfg.setup_ch_2g)
+    [ -n "$ch2" ] || ch2="auto"
+    local ch5=$(uci -q get meshctl.cfg.setup_ch_5g)
+    [ -n "$ch5" ] || ch5="auto"
     cat <<EOF
 <h1>创建 Mesh 网络</h1>
-<p>本机将作为<b>主路由</b>。请设置 LAN 地址和 WiFi，其他节点会加入这个网络。</p>
+<p>本机将作为<b>主路由</b>。请设置 LAN 地址、WiFi 和管理密码，其他节点会加入这个网络。</p>
 $MESH_NOTE
 <form method="post" action="/cgi-bin/setup">
 <input type="hidden" name="action" value="create">
@@ -119,14 +119,33 @@ $MESH_NOTE
 <input name="ssid_2g" value="$ssid2" required>
 <label>2.4G WiFi 密码</label>
 <input name="key_2g" type="password" required minlength="8" placeholder="至少 8 位">
+<label>2.4G 信道</label>
+<select name="ch_2g">
+  <option value="auto"$([ "$ch2" = auto ] && echo selected)>自动</option>
+  <option value="1"$([ "$ch2" = 1 ] && echo selected)>1</option>
+  <option value="6"$([ "$ch2" = 6 ] && echo selected)>6</option>
+  <option value="11"$([ "$ch2" = 11 ] && echo selected)>11</option>
+  <option value="13"$([ "$ch2" = 13 ] && echo selected)>13</option>
+</select>
 <label>5G WiFi 名称</label>
 <input name="ssid_5g" value="OWRT-5G" required>
 <label>5G WiFi 密码</label>
 <input name="key_5g" type="password" required minlength="8" placeholder="至少 8 位">
+<label>5G 信道</label>
+<select name="ch_5g">
+  <option value="auto"$([ "$ch5" = auto ] && echo selected)>自动</option>
+  <option value="36"$([ "$ch5" = 36 ] && echo selected)>36</option>
+  <option value="44"$([ "$ch5" = 44 ] && echo selected)>44</option>
+  <option value="149"$([ "$ch5" = 149 ] && echo selected)>149</option>
+  <option value="157"$([ "$ch5" = 157 ] && echo selected)>157</option>
+  <option value="161"$([ "$ch5" = 161 ] && echo selected)>161</option>
+</select>
+<label>root 管理密码（留空则不设密码）</label>
+<input name="root_pass" type="password" placeholder="可选，留空=root 无密码">
 <button type="submit">完成设置并创建网络</button>
 </form>
 <p><small>设置完成后本机管理地址变为上方 LAN 地址，手机请重新连接新 WiFi。
-mesh 回程密钥自动生成，无需填写。</small></p>
+mesh 回程密钥自动生成，无需填写。信道选"自动"由设备按当地法规选择。</small></p>
 <p><a href="/cgi-bin/setup">← 返回上一步</a></p>
 EOF
     html_footer
@@ -209,7 +228,7 @@ valid_ip() {
 
 # ---- 创建主路由 ----
 create_network() {
-    local lan_ip="$1" dhstart="$2" dhlimit="$3" ssid2="$4" key2="$5" ssid5="$6" key5="$7"
+    local lan_ip="$1" dhstart="$2" dhlimit="$3" ssid2="$4" key2="$5" ssid5="$6" key5="$7" ch2="$8" ch5="$9" root_pass="${10}"
 
     valid_ip "$lan_ip" || { log "invalid lan_ip: $lan_ip"; return 1; }
     case "$dhstart" in ''|*[!0-9]*) return 1 ;; esac
@@ -228,6 +247,8 @@ create_network() {
     uci -q set meshctl.cfg.setup_dhcp_start="$dhstart"
     uci -q set meshctl.cfg.setup_dhcp_limit="$dhlimit"
     uci -q set meshctl.cfg.setup_ssid_2g="$ssid2"
+    uci -q set meshctl.cfg.setup_ch_2g="$ch2"
+    uci -q set meshctl.cfg.setup_ch_5g="$ch5"
     uci commit meshctl
 
     # LAN 静态地址 + 掩码
@@ -244,7 +265,13 @@ create_network() {
     uci -q set dhcp.lan.leasetime='12h'
     uci commit dhcp
 
-    # WiFi：按 band 逐个改 default_radioX 的 SSID/密码，不碰 mesh 接口
+    # root 管理密码：留空则不设（保持 root 无密码）。用 passwd 写入。
+    if [ -n "$root_pass" ]; then
+        echo "root:$root_pass" | chpasswd 2>/dev/null && log "root password set"
+    fi
+
+    # WiFi：按 band 逐个改 default_radioX 的 SSID/密码/信道，不碰 mesh 接口。
+    # 信道写在 wifi-device（radio）上，不是 wifi-iface。
     local r band sec
     for r in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-device$/\1/p"); do
         band=$(uci -q get wireless.$r.band)
@@ -256,12 +283,14 @@ create_network() {
                 uci -q set wireless.$sec.key="$key2"
                 uci -q set wireless.$sec.encryption='psk2+ccmp'
                 uci -q set wireless.$sec.disabled='0'
+                [ -n "$ch2" ] && [ "$ch2" != "auto" ] && uci -q set wireless.$r.channel="$ch2"
                 ;;
             5g)
                 uci -q set wireless.$sec.ssid="$ssid5"
                 uci -q set wireless.$sec.key="$key5"
                 uci -q set wireless.$sec.encryption='psk2+ccmp'
                 uci -q set wireless.$sec.disabled='0'
+                [ -n "$ch5" ] && [ "$ch5" != "auto" ] && uci -q set wireless.$r.channel="$ch5"
                 ;;
         esac
     done
@@ -429,6 +458,9 @@ if [ "$method" = "POST" ]; then
     key2=$(urldecode "$(get_field "$body" key_2g)")
     ssid5=$(urldecode "$(get_field "$body" ssid_5g)")
     key5=$(urldecode "$(get_field "$body" key_5g)")
+    ch2=$(get_field "$body" ch_2g)
+    ch5=$(get_field "$body" ch_5g)
+    root_pass=$(urldecode "$(get_field "$body" root_pass)")
 else
     action=$(get_field "${QUERY_STRING:-}" action)
     [ -n "$action" ] || action="home"
@@ -460,7 +492,7 @@ fi
 # POST：执行动作
 case "$action" in
     create)
-        if create_network "$lan_ip" "$dhcp_start" "$dhcp_limit" "$ssid2" "$key2" "$ssid5" "$key5"; then show_status; else
+        if create_network "$lan_ip" "$dhcp_start" "$dhcp_limit" "$ssid2" "$key2" "$ssid5" "$key5" "$ch2" "$ch5" "$root_pass"; then show_status; else
             html_header
             echo '<h1>提交失败</h1><div class="msg err">LAN 地址或参数不合法（IP 需为 x.x.x.x，DHCP 起始/数量需为数字，WiFi 名称密码不能空）。</div>'
             echo '<p><a href="/cgi-bin/setup?action=create">← 返回重试</a></p>'
