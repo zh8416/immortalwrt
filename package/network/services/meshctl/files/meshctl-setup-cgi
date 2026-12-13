@@ -332,7 +332,12 @@ create_network() {
     case "$dhstart" in ''|*[!0-9]*) return 1 ;; esac
     case "$dhlimit" in ''|*[!0-9]*) return 1 ;; esac
     [ -n "$ssid2" ] && [ -n "$key2" ] || return 1
-    [ -n "$ssid5" ] && [ -n "$key5" ] || return 1
+    if [ $# -ge 12 ]; then
+        [ -n "$ssid5_1" ] && [ -n "$key5_1" ] || return 1
+        [ -n "$ssid5_2" ] && [ -n "$key5_2" ] || return 1
+    else
+        [ -n "$ssid5_1" ] || return 1
+    fi
 
     # 关键：把本机从 RE 切成 CAP。默认 RE 的 cap_ip=192.168.1.1 会让
     # resolve_role 仍判为 re，所以必须同时清掉 cap_ip 并关掉 auto_role。
