@@ -1,0 +1,527 @@
+name: mesh - 四机型编译（仅 none，单文件上传）
+
+# mesh 测试分支专用编译工作流（owrt-mesh 分支）：
+#   - 只编译 none（纯净）版本，不带 OC/honk/all 额外软件包；
+#   - 四个机型各自独立一个编译任务：BE7000 / BE10000 / AX1800 / AX3600；
+#   - 产物用 actions/upload-artifact@v7 的 archive:false 直接上传单个文件，
+#     artifact 名即文件名，下载后无需解压（2026-12-13 按用户要求改造）；
+#   - 不拉取上游、不发 Release，仅 artifacts。
+on:
+  workflow_dispatch:
+    inputs:
+      build_ref:
+        description: '要编译的分支（默认触发分支；从 owrt 触发时填 owrt-mesh）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: build-mesh-4variants-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------- 1. 生成四机型矩阵（仅 none） ----------
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.group.outputs.matrix }}
+      devices_label: ${{ steps.group.outputs.label }}
+    steps:
+      - name: Checkout build ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.build_ref != '' && inputs.build_ref || github.ref_name }}
+
+      - name: Verify config file
+        run: |
+          CONFIG_FILE="all.config"
+          [ -f "$CONFIG_FILE" ] || { echo "::error::缺少 $CONFIG_FILE"; exit 1; }
+
+      - name: Build matrix (4 devices, none only)
+        id: group
+        run: |
+          python3 - <<'PYEOF' > matrix.json
+          import json
+          # 仅 none 版本；四机型各自独立任务
+          DEVICES = [
+              {"target": "be7000",  "board": "qualcommbe", "subtarget": "ipq95xx", "device": "xiaomi_be7000",  "label": "BE7000"},
+              {"target": "be10000", "board": "qualcommbe", "subtarget": "ipq95xx", "device": "xiaomi_be10000", "label": "BE10000"},
+              {"target": "ax1800",  "board": "qualcommax", "subtarget": "ipq60xx", "device": "xiaomi_ax1800",  "label": "AX1800"},
+              {"target": "ax3600",  "board": "qualcommax", "subtarget": "ipq807x", "device": "xiaomi_ax3600-stock", "label": "AX3600"},
+          ]
+          for d in DEVICES:
+              d["variant"] = "none"
+              d["packages"] = ""
+          print(json.dumps({"include": DEVICES}, ensure_ascii=False))
+          PYEOF
+          MATRIX=$(cat matrix.json)
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          LABEL=$(python3 -c 'import json; m=json.load(open("matrix.json")); print(" + ".join(x["label"] for x in m["include"]))')
+          echo "label=$LABEL" >> "$GITHUB_OUTPUT"
+          echo "共 $(python3 -c 'import json;print(len(json.load(open("matrix.json"))["include"]))') 个编译任务（4 机型，仅 none）"
+
+  # ---------- 2. 并行编译：四机型 × none ----------
+  build:
+    needs: [resolve]
+    if: ${{ needs.resolve.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 4G
+    steps:
+      - name: Record start time
+        id: start_time
+        run: echo "start_ts=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout build ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.build_ref != '' && inputs.build_ref || github.ref_name }}
+          fetch-depth: 0
+
+      - name: Cache source downloads (dl/)
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: openwrt-dl-${{ github.ref_name }}
+          restore-keys: |
+            openwrt-dl-
+
+      - name: Compute build cache key (per device with source hash)
+        id: cache-key
+        run: |
+          set -euo pipefail
+          HEAD_HASH=$(git rev-parse HEAD)
+          PREFIX="openwrt-build-${{ matrix.target }}"
+          echo "CACHE_PREFIX=$PREFIX" >> "$GITHUB_ENV"
+          echo "CACHE_KEY=$PREFIX-$HEAD_HASH" >> "$GITHUB_ENV"
+          echo "cache_prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+
+      - name: Restore build cache (ccache + toolchain)
+        id: cache-restore
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ env.CACHE_KEY }}
+          restore-keys: |
+            ${{ env.CACHE_PREFIX }}-
+          path: |
+            ./.ccache
+            ./staging_dir/host*
+            ./staging_dir/tool*
+
+      - name: Prepare restored build cache (touch stamps)
+        if: steps.cache-restore.outputs.cache-matched-key != ''
+        run: |
+          find ./staging_dir -type d -name "stamp" -not -path "*target*" | while read -r DIR; do
+            find "$DIR" -type f -exec touch {} +
+          done
+          mkdir -p ./tmp
+          echo "1" > ./tmp/.build
+          echo "restored cache: ${{ steps.cache-restore.outputs.cache-matched-key }}"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost /usr/local/lib/node_modules
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          if ! sudo apt-get update; then
+            sudo rm -rf /var/lib/apt/lists/*
+            sudo apt-get update
+          fi
+          if ! apt-cache policy build-essential | awk '/Candidate: [0-9]/{found=1} END{exit !found}'; then
+            echo "::warning::Ubuntu apt source missing; adding azure.archive.ubuntu.com"
+            . /etc/os-release
+            sudo tee /etc/apt/sources.list.d/ubuntu-rescue.sources >/dev/null <<EOF
+          Types: deb
+          URIs: http://azure.archive.ubuntu.com/ubuntu/
+          Suites: ${VERSION_CODENAME:-resolute} ${VERSION_CODENAME:-resolute}-updates ${VERSION_CODENAME:-resolute}-security ${VERSION_CODENAME:-resolute}-backports
+          Components: main restricted universe multiverse
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+            sudo rm -rf /var/lib/apt/lists/*
+            sudo apt-get update
+          fi
+          apt-cache policy build-essential | awk '/Candidate: [0-9]/{found=1} END{exit !found}' || {
+            echo "::error::apt source broken: no build-essential candidate"
+            exit 1
+          }
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
+            python3-setuptools rsync swig unzip zlib1g-dev file wget time
+
+      - name: Prepare config for device
+        env:
+          CONFIG_FILE: all.config
+          TARGET: ${{ matrix.target }}
+          DEVICE: ${{ matrix.device }}
+        run: |
+          set -euo pipefail
+          echo "配置源: $CONFIG_FILE | 机型: $DEVICE ($TARGET) | 版本: ${{ matrix.variant }}"
+          cp "$CONFIG_FILE" .config
+
+          case "$TARGET" in
+            be7000|be10000)
+              # qualcommbe / ipq95xx：只选中目标机型
+              dev_suffix="${DEVICE#xiaomi_}"
+              grep -qx "CONFIG_TARGET_DEVICE_qualcommbe_ipq95xx_DEVICE_${DEVICE}=y" .config || \
+                echo "CONFIG_TARGET_DEVICE_qualcommbe_ipq95xx_DEVICE_${DEVICE}=y" >> .config
+              awk -v keep="$DEVICE" '
+                /^CONFIG_TARGET_DEVICE_qualcommbe_ipq95xx_DEVICE_xiaomi_be(7000|10000)=y$/ {
+                  d=$0; sub(/^.*DEVICE_/,"",d); sub(/=y$/,"",d)
+                  if (index(" " keep " ", " " d " ") == 0) {
+                    sub(/^CONFIG_TARGET_DEVICE_/, "# CONFIG_TARGET_DEVICE_"); sub(/=y$/, " is not set")
+                  }
+                }
+                { print }
+              ' .config > .config.dev && mv .config.dev .config
+              echo "CONFIG_TARGET_MULTI_PROFILE=y" >> .config
+              echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y" >> .config
+              ;;
+            ax1800)
+              TPL=".github/targets/ax1800.target"
+              [ -f "$TPL" ] || { echo "::error::缺少 $TPL"; exit 1; }
+              python3 - "$TPL" <<'PYEOF'
+          import re, sys
+          tpl = sys.argv[1]
+          ax = {}
+          for l in open(tpl, encoding='utf-8', errors='replace'):
+              s = l.rstrip('\n')
+              m = re.match(r'^(# )?CONFIG_TARGET_([A-Za-z0-9_.-]+)(.*)$', s)
+              if m:
+                  ax[m.group(2)] = s
+          out = []
+          for l in open('.config', encoding='utf-8', errors='replace'):
+              s = l.rstrip('\n')
+              m = re.match(r'^(# )?CONFIG_TARGET_([A-Za-z0-9_.-]+)(.*)$', s)
+              if m:
+                  continue
+              out.append(s)
+          for k, v in ax.items():
+              out.append(v)
+          open('.config', 'w', encoding='utf-8', newline='\n').write('\n'.join(out) + '\n')
+          print('AX1800 target 段已注入（全量替换，%d 行）' % len(ax))
+          PYEOF
+              for p in kmod-ath11k kmod-ath11k-ahb kmod-ath11k-pci \
+                       ath11k-firmware-ipq6018-ddwrt ipq-wifi-xiaomi_ax1800 kmod-nss-wifi-drv; do
+                grep -qx "CONFIG_PACKAGE_${p}=y" .config || echo "CONFIG_PACKAGE_${p}=y" >> .config
+              done
+              ;;
+            ax3600)
+              TPL=".github/targets/ax3600.target"
+              [ -f "$TPL" ] || { echo "::error::缺少 $TPL"; exit 1; }
+              python3 - "$TPL" <<'PYEOF'
+          import re, sys
+          tpl = sys.argv[1]
+          ax = {}
+          for l in open(tpl, encoding='utf-8', errors='replace'):
+              s = l.rstrip('\n')
+              m = re.match(r'^(# )?CONFIG_TARGET_([A-Za-z0-9_.-]+)(.*)$', s)
+              if m:
+                  ax[m.group(2)] = s
+          out = []
+          for l in open('.config', encoding='utf-8', errors='replace'):
+              s = l.rstrip('\n')
+              m = re.match(r'^(# )?CONFIG_TARGET_([A-Za-z0-9_.-]+)(.*)$', s)
+              if m:
+                  continue
+              out.append(s)
+          for k, v in ax.items():
+              out.append(v)
+          open('.config', 'w', encoding='utf-8', newline='\n').write('\n'.join(out) + '\n')
+          print('AX3600 target 段已注入（全量替换，%d 行）' % len(ax))
+          PYEOF
+              for p in kmod-ath11k kmod-ath11k-ahb kmod-ath11k-pci \
+                       ath11k-firmware-ipq8074-ddwrt \
+                       kmod-ath10k ath10k-firmware-qca9887 ipq-wifi-xiaomi_ax3600 \
+                       kmod-nss-wifi-drv; do
+                sed -i "s|^# CONFIG_PACKAGE_${p} is not set$|CONFIG_PACKAGE_${p}=y|" .config
+                grep -qx "CONFIG_PACKAGE_${p}=y" .config || echo "CONFIG_PACKAGE_${p}=y" >> .config
+              done
+              # AX3600-stock 预置 wireless + MAC 修复
+              mkdir -p files/etc/config
+              cat > files/etc/config/wireless <<'WLANEOF'
+          config wifi-device 'radio0'
+              option type 'mac80211'
+              option path 'soc@0/20000000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0'
+              option band '5g'
+              option channel '149'
+              option htmode 'VHT80'
+              option country 'CN'
+
+          config wifi-iface 'default_radio0'
+              option device 'radio0'
+              option network 'lan'
+              option mode 'ap'
+              option ssid 'OWRT-Xiaomi-AX3600-STOCK-5.8G'
+              option encryption 'psk2+ccmp'
+              option key '12345678'
+              option disabled '0'
+
+          config wifi-device 'radio1'
+              option type 'mac80211'
+              option path 'platform/soc@0/c000000.wifi'
+              option band '5g'
+              option channel '36'
+              option htmode 'HE80'
+              option country 'CN'
+
+          config wifi-iface 'default_radio1'
+              option device 'radio1'
+              option network 'lan'
+              option mode 'ap'
+              option ssid 'OWRT-Xiaomi-AX3600-STOCK-5.2G'
+              option encryption 'psk2+ccmp'
+              option key '12345678'
+              option disabled '0'
+
+          config wifi-device 'radio2'
+              option type 'mac80211'
+              option path 'platform/soc@0/c000000.wifi+1'
+              option band '2g'
+              option channel 'auto'
+              option htmode 'HE20'
+              option country 'CN'
+
+          config wifi-iface 'default_radio2'
+              option device 'radio2'
+              option network 'lan'
+              option mode 'ap'
+              option ssid 'OWRT-Xiaomi-AX3600-STOCK-2.4G'
+              option encryption 'psk2+ccmp'
+              option key '12345678'
+              option disabled '0'
+          WLANEOF
+              mkdir -p files/etc/uci-defaults
+              cat > files/etc/uci-defaults/99-ax3600-stock-mac <<'WIFIEOF'
+          #!/bin/sh
+          [ "$(board_name 2>/dev/null)" = "xiaomi,ax3600-stock" ] || exit 0
+          base_mac=$(hexdump -s 0 -n 6 -e '6/1 "%02x:"' /dev/mtd8ro 2>/dev/null | sed 's/:$//')
+          case "$base_mac" in
+              *:*) ;;
+              *)   base_mac="8c:de:f9:b2:82:c0" ;;
+          esac
+          prefix=${base_mac%:*}
+          last=${base_mac##*:}
+          aiot_mac=$(printf '%s:%02x' "$prefix" "$((0x$last + 3))")
+          uci -q set wireless.default_radio0.macaddr="$aiot_mac"
+          uci -q commit wireless
+          exit 0
+          WIFIEOF
+              chmod +x files/etc/uci-defaults/99-ax3600-stock-mac
+              echo "已注入 AX3600-stock 预置 wireless 配置 + MAC 修复"
+              ;;
+          esac
+
+          echo "--- 目标 target 段 ---"
+          grep -E '^CONFIG_TARGET_(qualcommbe|qualcommax)(_ipq95xx|_ipq60xx|_ipq807x)?=y$|^CONFIG_TARGET_PROFILE=|^CONFIG_TARGET_DEVICE_.*DEVICE_xiaomi.*=y$' .config | grep -v 'is not set' | head -10
+
+      - name: Update feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a -p honk
+          ./scripts/feeds install -a
+          echo "--- honk 来源确认 ---"
+          readlink -f package/feeds/honk/honk 2>/dev/null || true
+          readlink -f package/feeds/honk/luci-app-honk 2>/dev/null || true
+
+      - name: Use MinimaxFlora AdGuardHome
+        run: |
+          set -euo pipefail
+          rm -rf feeds/luci/applications/luci-app-adguardhome
+          rm -rf package/feeds/adg/luci-app-adguardhome
+          rm -rf package/luci-app-adguardhome
+          git clone --depth=1 --single-branch \
+            https://github.com/MinimaxFlora/luci-app-adguardhome.git \
+            package/luci-app-adguardhome
+          echo "MinimaxFlora version: $(grep -m1 'PKG_VERSION' package/luci-app-adguardhome/Makefile)"
+
+      - name: Prepare build config
+        run: |
+          echo "CONFIG_DEVEL=y" >> .config
+          echo "CONFIG_CCACHE=y" >> .config
+          export FORCE=1
+          make defconfig
+          case "${{ matrix.target }}" in
+            be7000|be10000) grep -qx 'CONFIG_TARGET_qualcommbe_ipq95xx=y' .config || { echo "::error::BE target 未生效"; exit 1; }
+                grep -qE "^CONFIG_TARGET_(DEVICE_)?qualcommbe_ipq95xx_DEVICE_${{ matrix.device }}=y" .config || { echo "::error::${{ matrix.device }} 未选中"; exit 1; } ;;
+            ax1800) grep -qx 'CONFIG_TARGET_qualcommax_ipq60xx=y' .config || { echo "::error::AX1800 target(ipq60xx) 未生效"; exit 1; }
+                grep -qx 'CONFIG_TARGET_PROFILE="DEVICE_xiaomi_ax1800"' .config || { echo "::error::AX1800 profile 未生效"; exit 1; } ;;
+            ax3600) grep -qx 'CONFIG_TARGET_qualcommax_ipq807x=y' .config || { echo "::error::AX3600 target(ipq807x) 未生效"; exit 1; }
+                grep -qx 'CONFIG_TARGET_PROFILE="DEVICE_xiaomi_ax3600-stock"' .config || { echo "::error::AX3600 stock profile 未生效"; exit 1; } ;;
+          esac
+          echo "target 与机型校验通过"
+
+      - name: Download sources
+        run: make download -j$(nproc)
+
+      - name: Compile firmware
+        run: make -j$(nproc) || make -j1 V=s
+
+      - name: Save build cache (only on cache miss)
+        if: ${{ success() && steps.cache-restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ env.CACHE_KEY }}
+          path: |
+            ./.ccache
+            ./staging_dir/host*
+            ./staging_dir/tool*
+
+      - name: Collect assets (none, single files)
+        id: collect
+        env:
+          DEVICE: ${{ matrix.device }}
+          TARGET: ${{ matrix.target }}
+          BOARD: ${{ matrix.board }}
+          SUBTARGET: ${{ matrix.subtarget }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          STAMP=$(TZ=Asia/Shanghai date +'%Y.%m.%d-%H.%M.%S')
+          echo "STAMP=$STAMP" >> "$GITHUB_ENV"
+          T="bin/targets/${BOARD}/${SUBTARGET}"
+          [ -d "$T" ] || { echo "::error::未找到输出目录 $T"; exit 1; }
+          pick() {
+            local dev="$1" hint="$2" ext="$3" f
+            f=$(find "$T" -maxdepth 1 -type f -name "*${dev}*${hint}*.${ext}" | head -n1)
+            [ -z "$f" ] && f=$(find "$T" -maxdepth 1 -type f -name "*${dev}*.${ext}" | head -n1)
+            [ -z "$f" ] && { echo "::error::缺少 ${dev} 的 .${ext}"; exit 1; }
+            base=$(basename "$f")
+            # 文件名插入 none 标签：...-sysupgrade-none-STAMP.bin
+            cp "$f" "release-assets/${base%.*}-none-${STAMP}.${base##*.}"
+          }
+          if [ "$DEVICE" = "xiaomi_ax3600-stock" ]; then
+            pick "xiaomi_ax3600-stock" "squashfs-sysupgrade" "bin"
+            pick "xiaomi_ax3600-stock" "factory" "ubi"
+          else
+            pick "$DEVICE" "squashfs-sysupgrade" "bin"
+            pick "$DEVICE" "factory" "ubi"
+            pick "$DEVICE" "initramfs-uImage" "itb"
+          fi
+          echo "已收集产物："
+          ls -lh release-assets
+
+      # ---- 单文件分别上传：archive:false 直接上传，artifact 名即文件名，下载无需解压 ----
+      # v7 direct upload 限制：archive:false 只能单个文件，glob 解析到多文件会失败。
+      # 因此每个文件一个 upload step。
+      - name: Upload sysupgrade (none)
+        uses: actions/upload-artifact@v7
+        with:
+          path: release-assets/*-none-*.bin
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload factory (none)
+        uses: actions/upload-artifact@v7
+        with:
+          path: release-assets/*-none-*.ubi
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload initramfs (none)
+        if: ${{ matrix.target != 'ax3600' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: release-assets/*-none-*.itb
+          archive: false
+          retention-days: 7
+          if-no-files-found: warn
+
+  # ---------- 3. 缓存轮转 ----------
+  cache-rollover:
+    name: Roll build cache generations
+    needs: [build]
+    if: ${{ always() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: imm-cache-rollover-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Keep only newest cache per device
+        run: |
+          set -euo pipefail
+          echo "=== before cleanup ==="
+          gh cache list --repo "$GH_REPO" --limit 100 --json id,key,lastAccessedAt \
+            --jq '.[] | select(.key | startswith("openwrt-build-")) | [.key,.id,.lastAccessedAt] | @tsv' | sort
+          gh cache list --repo "$GH_REPO" --limit 100 --json id,key,lastAccessedAt \
+            --jq '.[] | select(.key | startswith("openwrt-build-")) | [.key,.id,.lastAccessedAt] | @tsv' | \
+            sort -k1,1 -k3,3r | awk -F'\t' '
+              { key=$1; if (seen[key]++) print $2 }
+            ' | while read -r CID; do
+              [ -n "$CID" ] || continue
+              echo "delete old cache id=$CID"
+              gh cache delete "$CID" --repo "$GH_REPO" || echo "warning: delete $CID failed"
+            done
+          echo "=== after cleanup ==="
+          gh cache list --repo "$GH_REPO" --limit 100 --json key,sizeInBytes \
+            --jq '.[] | select(.key | startswith("openwrt-")) | [.key,.sizeInBytes] | @tsv'
+
+  # ---------- 4. 汇总通知 ----------
+  notify:
+    needs: [resolve, build]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write Job Summary
+        run: |
+          {
+            echo "## mesh 四机型编译（仅 none，单文件上传）"
+            echo ""
+            echo "- 编译结果：${{ needs.build.result }}"
+            echo "- 机型：${{ needs.resolve.outputs.devices_label }}"
+            echo "- 产物：artifacts 单文件（archive:false，下载无需解压）"
+            echo "- 构建记录：[#${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: PushPlus result notification
+        env:
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          DEV_LABEL: ${{ needs.resolve.outputs.devices_label }}
+        run: |
+          set +e
+          [ -z "${PUSHPLUS_TOKEN:-}" ] && { echo "::warning::PUSHPLUS_TOKEN 未配置，跳过"; exit 0; }
+          case "${BUILD_RESULT:-}" in
+            success) ST="成功"; COLOR="green" ;;
+            failure) ST="失败"; COLOR="red" ;;
+            skipped) ST="跳过"; COLOR="#e67e22" ;;
+            *) ST="${BUILD_RESULT:-未知}"; COLOR="#555" ;;
+          esac
+          RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          python3 - "$ST" "$COLOR" "$BUILD_RESULT" "$DEV_LABEL" "$RUN_URL" <<'PYEOF' > payload.json
+          import json,sys,html
+          st,color,build,label,url=sys.argv[1:6]
+          rows=[("工作流","mesh 四机型编译（none）"),("状态",f'<span style="color:{color}">{html.escape(st)}</span>'),
+                ("编译",html.escape(build or "-")),
+                ("机型",html.escape(label or "-")),
+                ("运行链接",f'<a href="{html.escape(url)}">查看日志</a>')]
+          body="<table border=1 cellpadding=6 cellspacing=0>"+"".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k,v in rows)+"</table>"
+          print(json.dumps({"token":"","title":f"{st} | mesh 四机型编译","content":body,"template":"html"},ensure_ascii=False))
+          PYEOF
+          python3 - "payload.json" "$PUSHPLUS_TOKEN" <<'PYEOF' > payload2.json
+          import json,sys
+          d=json.load(open(sys.argv[1])); d["token"]=sys.argv[2]
+          print(json.dumps(d,ensure_ascii=False))
+          PYEOF
+          curl -sS -X POST "https://www.pushplus.plus/send" -H "Content-Type: application/json" \
+            --data-binary @payload2.json | head -c 200
