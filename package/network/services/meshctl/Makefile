@@ -26,7 +26,7 @@ define Package/meshctl
   SUBMENU:=Mesh
   TITLE:=meshctl mesh suite (CAP/RE auto-role, 802.11s 5G backhaul)
   URL:=https://github.com/zh8416/immortalwrt
-  DEPENDS:=+ubus +ubusd +libopenssl +wpad-mesh-openssl +mosquitto-ssl +hostapd-common +iw
+  DEPENDS:=+ubus +ubusd +libopenssl +openssl-util +wpad-mesh-openssl +mosquitto-ssl +hostapd-common +iw
   PKGARCH:=all
 endef
 
