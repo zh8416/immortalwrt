@@ -73,6 +73,8 @@ meshctl_apply_config() {
     local bh_ssid=$(echo "$config_json" | sed -n 's/.*"bh_ssid":"\([^"]*\)".*/\1/p')
     local bh_key=$(echo "$config_json" | sed -n 's/.*"bh_key":"\([^"]*\)".*/\1/p')
     local bh_band=$(echo "$config_json" | sed -n 's/.*"bh_band":"\([^"]*\)".*/\1/p')
+    local bh_channel=$(echo "$config_json" | sed -n 's/.*"bh_channel":"\([^"]*\)".*/\1/p')
+    local bh_htmode=$(echo "$config_json" | sed -n 's/.*"bh_htmode":"\([^"]*\)".*/\1/p')
     # 数字字段（可负）
     local bh_width=$(echo "$config_json" | sed -n 's/.*"bh_width":\([0-9][0-9]*\).*/\1/p')
     local reject_rssi=$(echo "$config_json" | sed -n 's/.*"reject_rssi":\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
@@ -83,6 +85,9 @@ meshctl_apply_config() {
     # 回程参数（RE 真正要用的，P1 建 WDS 接口时读取）
     [ -n "$bh_ssid" ]  && uci set meshctl.cfg.bh_ssid="$bh_ssid"
     [ -n "$bh_key" ]   && uci set meshctl.cfg.bh_key="$bh_key"
+    # 关键：RE 必须同步 CAP 的信道和带宽，否则 802.11s 物理上组不了网
+    [ -n "$bh_channel" ] && uci set meshctl.cfg.backhaul_channel="$bh_channel"
+    [ -n "$bh_htmode" ]  && uci set meshctl.cfg.backhaul_htmode="$bh_htmode"
     # 关键：只写 meshctl.cfg 不够，wireless.mesh_bh.key 必须同步，
     # 否则 CAP 改了密钥下发后 RE 仍用旧密钥，mesh 永远连不上。
     # 只在密钥真的变化时 reload 对应 radio：RE 的 mesh 不设 network，

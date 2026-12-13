@@ -171,11 +171,18 @@ meshctl_ensure_mesh_iface() {
         return 1
     }
 
-    # 固定回程信道：CAP 用 161 作为全网基准；RE 跟随（避免 mesh 两端信道漂移）
+    # 固定回程信道：优先非 DFS 信道（149-165），避免每次都要等 60 秒 CAC 雷达检测
+    # CAP 和 RE 必须用同一信道，否则 802.11s 物理上组不了网
     local mesh_ch=$(uci -q get meshctl.cfg.backhaul_channel)
-    [ -z "$mesh_ch" ] && mesh_ch="161"
+    [ -z "$mesh_ch" ] && mesh_ch="149"  # 默认非 DFS 信道
     if [ "$(uci -q get wireless.$mesh_radio.channel)" != "$mesh_ch" ]; then
         uci -q set wireless.$mesh_radio.channel="$mesh_ch"
+    fi
+    # 同步带宽：RE 必须和 CAP 用同样的 htmode，否则 mesh 组不起来
+    local mesh_htmode=$(uci -q get meshctl.cfg.backhaul_htmode)
+    [ -z "$mesh_htmode" ] && mesh_htmode="EHT80"  # 默认 80MHz，比 160MHz 稳定
+    if [ "$(uci -q get wireless.$mesh_radio.htmode)" != "$mesh_htmode" ]; then
+        uci -q set wireless.$mesh_radio.htmode="$mesh_htmode"
     fi
 
     if [ -z "$(uci -q get wireless.mesh_bh)" ]; then

@@ -99,12 +99,14 @@ meshctl_distribute_config() {
     mosquitto_pub -h 127.0.0.1 -p 1883 -t "$MQTT_CAP_CONFIG" -m "$config_json" 2>/dev/null
 }
 
-# 构建配置 JSON（回程 SSID/密钥/频段/带宽 + 漫游阈值）
+# 构建配置 JSON（回程 SSID/密钥/频段/带宽/信道/htmode + 漫游阈值）
 meshctl_build_config_json() {
     local bh_ssid=$(meshctl_backhaul_ssid)
     local bh_key=$(meshctl_backhaul_key)
     local bh_band=$(meshctl_get backhaul_band)
     local bh_width=$(meshctl_get backhaul_width)
+    local bh_channel=$(meshctl_get backhaul_channel)
+    local bh_htmode=$(meshctl_get backhaul_htmode)
     local reject_rssi=$(meshctl_get reject_rssi)
     local kick_rssi=$(meshctl_get kick_rssi)
     local hysteresis=$(meshctl_get hysteresis)
@@ -112,14 +114,16 @@ meshctl_build_config_json() {
 
     [ -z "$bh_band" ] && bh_band="5g"
     [ -z "$bh_width" ] && bh_width="80"
+    [ -z "$bh_channel" ] && bh_channel="149"  # 默认非 DFS 信道
+    [ -z "$bh_htmode" ] && bh_htmode="EHT80"  # 默认 80MHz
     [ -z "$reject_rssi" ] && reject_rssi="-70"
     [ -z "$kick_rssi" ] && kick_rssi="-65"
     [ -z "$hysteresis" ] && hysteresis="8"
     [ -z "$roam_enabled" ] && roam_enabled="1"
 
     # 必须单行输出：mosquitto_sub | while read 按行读取，多行 JSON 会被拆散
-    printf '{"bh_ssid":"%s","bh_key":"%s","bh_band":"%s","bh_width":%s,"reject_rssi":%s,"kick_rssi":%s,"hysteresis":%s,"roam_enabled":%s}\n' \
-        "$bh_ssid" "$bh_key" "$bh_band" "$bh_width" "$reject_rssi" "$kick_rssi" "$hysteresis" "$roam_enabled"
+    printf '{"bh_ssid":"%s","bh_key":"%s","bh_band":"%s","bh_width":%s,"bh_channel":"%s","bh_htmode":"%s","reject_rssi":%s,"kick_rssi":%s,"hysteresis":%s,"roam_enabled":%s}\n' \
+        "$bh_ssid" "$bh_key" "$bh_band" "$bh_width" "$bh_channel" "$bh_htmode" "$reject_rssi" "$kick_rssi" "$hysteresis" "$roam_enabled"
 }
 
 # 订阅 RE 状态上报（后台循环，断线自动重连）
