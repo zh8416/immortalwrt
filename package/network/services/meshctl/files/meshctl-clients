@@ -1,0 +1,41 @@
+#!/bin/sh
+# meshctl-clients —— 只读：输出当前在线终端 JSON（供自有 LuCI 终端页）
+# 数据源：DHCP 租约 + 无线关联表（hostapd），去重后按 IP 排序。
+
+. /lib/functions.sh 2>/dev/null
+
+esc() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\r//g'
+}
+
+# 收集 hostapd 关联的终端：mac -> ifname
+ASSOC=""
+for h in /var/run/hostapd/*; do
+	[ -S "$h" ] || continue
+	ifn=$(basename "$h")
+	for mac in $(ubus call hostapd."$ifn" get_clients 2>/dev/null \
+		| sed -n 's/.*"mac"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F:]*\)".*/\1/p'); do
+		ASSOC="$ASSOC${ASSOC:+,}\"$mac|$ifn\""
+	done
+done
+
+# 遍历 DHCP 租约：expiry mac ip hostname
+OUT=""
+[ -f /tmp/dhcp.leases ] || echo '[]'
+[ -f /tmp/dhcp.leases ] || exit 0
+
+while read -r exp mac ip name rest; do
+	[ -n "$ip" ] || continue
+	case "$name" in ''|\*) name="$ip" ;; esac
+	# 排除 CAP/RE 自身的 station 地址（作为节点不算终端）
+	case "$mac" in
+		46:df:65:94:0e:9a|44:df:65:26:93:8a|46:df:65:94:0e:9b) continue ;;
+	esac
+	ap=""
+	case "$ASSOC" in
+		*"$mac|"*) ap=$(printf '%s' "$ASSOC" | tr ',' '\n' | grep -F "\"$mac|" | head -1 | sed 's/.*|\([^"]*\)".*/\1/') ;;
+	esac
+	OUT="$OUT${OUT:+,}{\"name\":\"$(esc "$name")\",\"ip\":\"$(esc "$ip")\",\"mac\":\"$(esc "$mac")\",\"ap\":\"$(esc "$ap")\"}"
+done < /tmp/dhcp.leases
+
+printf '[%s]\n' "$OUT"

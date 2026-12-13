@@ -1,4 +1,83 @@
 {
+	"admin/mesh": {
+		"title": "Mesh",
+		"order": 45,
+		"action": {
+			"type": "firstchild",
+			"preferred": "management",
+			"recurse": true
+		},
+		"depends": {
+			"acl": [ "luci-app-meshctl" ]
+		}
+	},
+	"admin/mesh/management": {
+		"title": "Network Management",
+		"order": 10,
+		"action": {
+			"type": "firstchild",
+			"preferred": "home",
+			"recurse": true
+		},
+		"depends": {
+			"acl": [ "luci-app-meshctl" ]
+		}
+	},
+	"admin/mesh/management/home": {
+		"title": "Home",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "meshctl/home"
+		},
+		"depends": {
+			"acl": [ "luci-app-meshctl" ]
+		}
+	},
+	"admin/mesh/management/topology": {
+		"title": "Network Topology",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "meshctl/topology"
+		},
+		"depends": {
+			"acl": [ "luci-app-meshctl" ]
+		}
+	},
+	"admin/mesh/management/clients": {
+		"title": "Clients",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "meshctl/clients"
+		},
+		"depends": {
+			"acl": [ "luci-app-meshctl" ]
+		}
+	},
+	"admin/mesh/management/settings": {
+		"title": "Wireless Settings",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "meshctl/settings"
+		},
+		"depends": {
+			"acl": [ "luci-app-meshctl" ]
+		}
+	},
+	"admin/mesh/management/advanced": {
+		"title": "Advanced Settings",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "meshctl/advanced"
+		},
+		"depends": {
+			"acl": [ "luci-app-meshctl" ]
+		}
+	},
 	"admin/network/meshctl": {
 		"title": "回程诊断",
 		"order": 55,

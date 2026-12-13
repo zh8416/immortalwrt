@@ -65,6 +65,24 @@ HYSTERESIS=$(uci -q get meshctl.cfg.hysteresis)
 WIRED_PRIORITY=$(uci -q get meshctl.cfg.wired_priority)
 HEARTBEAT=$(uci -q get meshctl.cfg.heartbeat_timeout)
 
+# ---------------------------------------------------------------- 展示字段（供自有 LuCI 管理界面）
+HOSTNAME=$(uci -q get system.@system[0].hostname)
+[ -n "$HOSTNAME" ] || HOSTNAME="OWRT"
+MODEL=$(cat /tmp/sysinfo/model 2>/dev/null | tr -d '\r\n')
+FIRMWARE=$(sed -n 's/^DISTRIB_REVISION=.\(.*\).$/\1/p' /etc/openwrt_release 2>/dev/null)
+# 本机 SSID 列表（只取启用的 ap 口，去重）
+SSIDS=""
+SSID_SEEN=" "
+for s in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([a-z0-9_]*\)\.ssid=.*/\1/p'); do
+	[ "$(uci -q get wireless.$s.disabled)" = "1" ] && continue
+	[ "$(uci -q get wireless.$s.mode)" = "ap" ] || continue
+	v=$(uci -q get wireless.$s.ssid)
+	[ -n "$v" ] || continue
+	case "$SSID_SEEN" in *" $v "*) continue ;; esac
+	SSID_SEEN="$SSID_SEEN$v "
+	SSIDS="$SSIDS${SSIDS:+,}\"$v\""
+done
+
 # role=auto 时按"cap_ip 有值即为 re"解析出实际角色（与 meshctl_resolve_role 同口径，
 # 但不做任何网络探测，保持本脚本纯本地、可秒回）
 if [ "$ROLE" = "auto" ] || [ -z "$ROLE" ]; then
@@ -170,6 +188,20 @@ if [ -s /var/run/meshctl/topology.json ]; then
 	fi
 fi
 
+# 成员/客户端统计：从 topology.json 数节点（排除本机），从 DHCP 租约数终端（排除 CAP/RE 自身）
+PEERS_TOTAL=0
+PEERS_ONLINE=0
+if [ "$TOPO" != "null" ]; then
+	PEERS_TOTAL=$(printf '%s' "$TOPO" | grep -o '"id"' | wc -l)
+	PEERS_TOTAL=$((PEERS_TOTAL > 0 ? PEERS_TOTAL - 1 : 0))
+	# seen 字段在 heartbeat_timeout 内视为在线；没有 seen 的（本机）不算
+	PEERS_ONLINE=$(printf '%s' "$TOPO" | tr ',' '\n' | grep -c '"seen"')
+fi
+CLIENTS_TOTAL=0
+if [ -f /tmp/dhcp.leases ]; then
+	CLIENTS_TOTAL=$(awk 'NF>=4 {print $4}' /tmp/dhcp.leases 2>/dev/null | grep -v '^\*$' | grep -viE '^(OWRT|re-[0-9a-f]*|cap-[0-9a-f]*)$' | sort -u | wc -l)
+fi
+
 # ---------------------------------------------------------------- 输出
 cat <<EOF
 {
@@ -177,14 +209,21 @@ cat <<EOF
   "self": {
     "role": $(jstr "$ROLE"),
     "node_id": $(jstr "$NODE_ID"),
+    "name": $(jstr "$HOSTNAME"),
+    "model": $(jstr "$MODEL"),
+    "firmware": $(jstr "$FIRMWARE"),
     "board": $(jstr "$BOARD"),
     "drivers": [$DRIVERS],
+    "ssids": [$SSIDS],
     "configured": $(jbool "$CONFIGURED"),
     "auto_role": $(jbool "$AUTO_ROLE"),
     "cap_ip": $(jstr "$CAP_IP"),
     "brdev": $(jstr "$BRDEV"),
     "br_ip": $(jstr "$BRIP")
   },
+  "peers_online": $PEERS_ONLINE,
+  "peers_total": $PEERS_TOTAL,
+  "clients_total": $CLIENTS_TOTAL,
   "wired": {
     "up": $(jbool $WIRED_UP),
     "ports": [$PORTS]

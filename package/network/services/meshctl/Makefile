@@ -52,6 +52,7 @@ define Package/meshctl/install
 	$(INSTALL_BIN) ./files/loopdetect $(1)/usr/sbin/meshctl-loopdetect
 	$(INSTALL_BIN) ./files/meshctl-uplinkd $(1)/usr/sbin/meshctl-uplinkd
 	$(INSTALL_BIN) ./files/meshctl-status $(1)/usr/sbin/meshctl-status
+	$(INSTALL_BIN) ./files/meshctl-clients $(1)/usr/sbin/meshctl-clients
 	$(INSTALL_BIN) ./files/meshctl-setupd $(1)/usr/sbin/meshctl-setupd
 	$(INSTALL_BIN) ./files/meshctl-setup-cgi $(1)/usr/sbin/meshctl-setup-cgi
 
