@@ -161,11 +161,22 @@ cap_mac_on_wire() {
     local cap_mac=""
     cap_mac=$(ip neigh show "$CAP_IP" 2>/dev/null | awk '{print $5; exit}')
     [ -z "$cap_mac" ] || [ "$cap_mac" = "00:00:00:00:00:00" ] && return 1
-    local port
-    for port in $(br fdb show br-lan 2>/dev/null | grep -i "$cap_mac" | awk '{print $3}'); do
-        case "$port" in
-            lan*|eth*|sw*) return 0 ;;
-        esac
+
+    # 本固件（immortalwrt none 精简版）只有 brctl，没有 iproute2 的 `br` 命令。
+    # 用 brctl showmacs 的十进制 port no，映射回 /sys/class/net/*/brport/port_no
+    # （十六进制）。CAP MAC 学在 lan*/eth* 口 = 真有线回程，学在 mesh 口 = 无线。
+    local no name pno
+    for no in $(brctl showmacs "$BR" 2>/dev/null | grep -i "$cap_mac" | awk '{print $1}'); do
+        for name in $(ls /sys/class/net/"$BR"/brif/ 2>/dev/null); do
+            pno=$(cat /sys/class/net/"$name"/brport/port_no 2>/dev/null)
+            [ -z "$pno" ] && continue
+            pno=$((pno))   # 0xN -> N
+            if [ "$pno" = "$no" ]; then
+                case "$name" in
+                    lan*|eth*|sw*) return 0 ;;
+                esac
+            fi
+        done
     done
     return 1
 }
