@@ -173,14 +173,30 @@ EOF
 }
 
 show_status() {
+    # 参数：reboot=创建网络后重启生效；join=加入网络等待中；空=通用
+    local mode="$1"
     html_header
-    cat <<EOF
-<h1>正在应用设置…</h1>
-<div class="msg ok">配置已提交，设备正在应用并重启相关服务。</div>
-<p>这通常需要 20~40 秒。<b>请勿断电</b>。完成后：
-主路由用新的 LAN 地址和 WiFi 名称访问；子节点会自动加入 Mesh。</p>
+    if [ "$mode" = "reboot" ]; then
+        cat <<EOF
+<h1>设置已保存</h1>
+<div class="msg ok">配置已写入，设备将在 <b>10 秒后自动重启</b>以应用新设置。</div>
+<p><b>请勿断电</b>。重启完成后（约 1 分钟）：
+用新的 LAN 地址访问管理页，手机连接新的 WiFi 名称即可上网。</p>
+<p><small>若 1 分钟后仍未恢复，请手动断电重启一次设备。</small></p>
+EOF
+    elif [ "$mode" = "join" ]; then
+        cat <<EOF
+<h1>正在加入网络…</h1>
+<div class="msg ok">本机正在连接主路由并建立 Mesh 回程，这通常需要 20~40 秒。</div>
+<p>完成后配网窗口会自动关闭，本机成为子节点。</p>
 <p><small><a href="/cgi-bin/setup?action=status">点此刷新状态</a></small></p>
 EOF
+    else
+        cat <<EOF
+<h1>正在应用设置…</h1>
+<div class="msg ok">配置已提交，设备正在应用并重启相关服务。</div>
+EOF
+    fi
     html_footer
 }
 
@@ -272,7 +288,10 @@ create_network() {
 
     # WiFi：按 band 逐个改 default_radioX 的 SSID/密码/信道，不碰 mesh 接口。
     # 信道写在 wifi-device（radio）上，不是 wifi-iface。
-    local r band sec
+    # 5G 同名修复（2026-12-13 实机 BE10000）：BE10000 有 radio0/radio1 两个 5G
+    # 射频，旧版给所有 5g radio 写同一个 ssid5 -> 两个 SSID 同名，手机只搜到一
+    # 个、搜不到第二个 5G。现在 5G 多 radio 时给后续 radio 的 ssid 加 -2/-3 后缀。
+    local r band sec r5_idx=0
     for r in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-device$/\1/p"); do
         band=$(uci -q get wireless.$r.band)
         sec="default_$r"
@@ -286,7 +305,10 @@ create_network() {
                 [ -n "$ch2" ] && [ "$ch2" != "auto" ] && uci -q set wireless.$r.channel="$ch2"
                 ;;
             5g)
-                uci -q set wireless.$sec.ssid="$ssid5"
+                r5_idx=$((r5_idx+1))
+                local ssid5_eff="$ssid5"
+                [ $r5_idx -gt 1 ] && ssid5_eff="${ssid5}-${r5_idx}"
+                uci -q set wireless.$sec.ssid="$ssid5_eff"
                 uci -q set wireless.$sec.key="$key5"
                 uci -q set wireless.$sec.encryption='psk2+ccmp'
                 uci -q set wireless.$sec.disabled='0'
@@ -299,96 +321,37 @@ create_network() {
     # mesh 密钥：全新 CAP 由 defaults 已随机生成；这里再兜底确保非空
     meshctl_backhaul_key >/dev/null 2>&1
 
-    # 后台应用网络 + 切换服务角色 + 自包含收尾。
-    # 关键教训（2026-12-13 实机两轮）：
-    #  1) 旧版把收尾交给 setupd 主循环检测 setup.state 触发 setup_cleanup，
-    #     但子 shell 一旦没写 done，setup_cleanup 永远不触发。
-    #  2) 即便改成自包含收尾，只要收尾逻辑还跑在 uhttpd fork 的子 shell 里，
-    #     uhttpd 响应完请求退出时会把整个进程组带走，子 shell 跑一半就死
-    #     （实测：LAN IP 改了、server 起了，但收尾没完成，setupd/uhttpd 全死）。
-    # 解法：把收尾写成独立脚本文件，用 nohup + setsid 彻底脱离 uhttpd 进程组，
-    # 保证它一定跑完。
-    local FINISH_SH="/tmp/meshctl-setup-finish.sh"
-    cat > "$FINISH_SH" <<FINISHEOF
-#!/bin/sh
-. /lib/functions.sh 2>/dev/null
-. /usr/share/meshctl/meshctl-common.sh 2>/dev/null
-LAN_IP="$lan_ip"
-DHSTART="$dhstart"
-DHLIMIT="$dhlimit"
-SETUP_STATE="$SETUP_STATE"
-SETUP_INTERFACE="$SETUP_INTERFACE"
-SETUP_STA_NET="$SETUP_STA_NET"
-SETUP_AP_NET="$SETUP_AP_NET"
-DNSMASQ_CFG="$DNSMASQ_CFG"
-log() { logger -t meshctl-setupd "cgi: \$*"; }
-step() { logger -t meshctl-setupd "cgi-finish: step \$*"; }
+    # 收尾策略（2026-12-13 实机定稿：保存后重启生效）：
+    # 之前几轮让收尾脚本在设备本地猛做 network reload / wifi reload / dnsmasq
+    # restart / firewall reload，与 setupd 的 respawn 并发，netifd 同时收到多
+    # 个变更请求状态混乱，最终设备彻底失联（192.168.1.1 / 192.168.5.1 都 ping
+    # 不通）。教训：配网收尾【不能】在 setupd 还活着时并发改网络。
+    #
+    # 新策略：create_network 前台已把全部配置写进 uci（LAN/WiFi/密码/信道/root），
+    # 收尾只负责：标记 configured=1、删 setup AP/sta 的 uci、disable setupd，
+    # 然后触发一次【延迟重启】。重启时 configured=1 -> uci-defaults 不再跑、
+    # setupd 的 should_run 守卫直接退出、所有服务按新 uci 统一初始化——没有任
+    # 何并发竞争，彻底避免失联。这也是品牌路由器"设置已保存，重启生效"的惯例。
+    meshctl_mark_configured
+    uci -q delete wireless.setup_ap
+    uci -q delete wireless.setup_sta
+    uci commit wireless
+    /etc/init.d/meshctl-setupd disable >/dev/null 2>&1
+    log "create saved: lan=$lan_ip dhcp=$dhstart+$dhlimit, rebooting in 10s to apply"
 
-step "start pid=\$\$ ppid=\$PPID"
-sleep 2
-step "network reload"
-/etc/init.d/network reload >/dev/null 2>&1
-step "wifi reload"
-wifi reload >/dev/null 2>&1
-# 角色已从 re 切到 cap：停掉 RE 专属服务，启动 CAP 的 server
-/etc/init.d/meshctl-agent stop >/dev/null 2>&1
-/etc/init.d/meshctl-agent disable >/dev/null 2>&1
-/etc/init.d/meshctl-uplinkd stop >/dev/null 2>&1
-/etc/init.d/meshctl-roam stop >/dev/null 2>&1
-/etc/init.d/mosquitto enable >/dev/null 2>&1
-/etc/init.d/mosquitto start >/dev/null 2>&1
-/etc/init.d/meshctl-server enable >/dev/null 2>&1
-step "meshctl-server restart"
-/etc/init.d/meshctl-server restart >/dev/null 2>&1
-step "server restarted, stopping setupd"
-# 收尾：停 setupd、删 setup AP/sta、恢复主 dnsmasq、从防火墙移除 setup、标记 configured
-#
-# 关键（2026-12-13 实机 BE10000@192.168.8.1）：不能用 /etc/init.d/meshctl-setupd stop！
-# rc.common 的 stop() 会 procd 杀掉整个进程组（killall -grp），而本脚本是
-# setsid 的新会话、父进程 ppid=1，setupd stop 时 procd 的 killall 模式匹配
-# 会把同组进程一起带走——实测脚本停在 stop 之后，删 setup AP/标记 configured
-# 全部没执行，手机一直连着 setup WiFi、configured 停在 0。
-# 正确做法：按 cmdline 精确 kill 进程，再清 procd 的启用状态（disable 只改
-# 软链接，不碰进程，安全）。
-for p in /proc/[0-9]*; do
-    c=\$(tr '\0' ' ' < "\$p/cmdline" 2>/dev/null)
-    case "\$c" in
-        */usr/sbin/meshctl-setupd*) kill "\${p#/proc/}" >/dev/null 2>&1 ;;
-    esac
-done
-/etc/init.d/meshctl-setupd disable >/dev/null 2>&1
-for p in /proc/[0-9]*; do
-    c=\$(tr '\0' ' ' < "\$p/cmdline" 2>/dev/null)
-    case "\$c" in *meshctl-setup-dnsmasq*) kill "\${p#/proc/}" >/dev/null 2>&1 ;; esac
-done
-uci -q delete wireless.setup_ap
-uci -q delete wireless.setup_sta
-uci -q delete network.\$SETUP_INTERFACE
-uci -q delete network.\$SETUP_STA_NET
-uci commit wireless
-uci commit network
-# 主 dnsmasq 配网期被 setupd 停掉，必须 restart（reload 对 stopped 无效）
-step "dnsmasq restart"
-/etc/init.d/dnsmasq restart >/dev/null 2>&1
-step "firewall cleanup"
-if [ -n "\$(uci -q get firewall.@zone[0])" ]; then
-    nets_new=""
-    for n in \$(uci -q get firewall.@zone[0].network); do
-        [ "\$n" != "\$SETUP_INTERFACE" ] && nets_new="\$nets_new \$n"
-    done
-    uci -q set firewall.@zone[0].network="\$(echo \$nets_new)"
-    uci commit firewall
-    /etc/init.d/firewall reload >/dev/null 2>&1
-fi
-meshctl_mark_configured
-echo "done at \$(date +%H:%M:%S) role=cap lan=\$LAN_IP" > "\$SETUP_STATE"
-log "create success: lan=\$LAN_IP dhcp=\$DHSTART+\$DHLIMIT, services switched to CAP, setup cleaned"
-FINISHEOF
-    chmod +x "$FINISH_SH"
-    # setsid 让收尾进程脱离 uhttpd 的进程组/控制终端（busybox 无 nohup，
-    # setsid 本身已足够）；stdin/stdout/stderr 全部重定向，确保 uhttpd 退出
-    # 不会带走它，收尾一定跑完。
-    setsid sh "$FINISH_SH" >/dev/null 2>&1 </dev/null &
+    # 延迟重启任务：用 start-stop-daemon 脱离 uhttpd 进程组（busybox setsid 本机
+    # 不 fork，ppid 仍指向 uhttpd，会被连带杀死；ssd -b 实测 ppid=1）。
+    # 给页面 10 秒把"即将重启"提示送达手机，再 reboot 统一应用配置。
+    local REBOOT_SH="/tmp/meshctl-setup-reboot.sh"
+    cat > "$REBOOT_SH" <<'REBOOTEOF'
+#!/bin/sh
+sleep 10
+logger -t meshctl-setupd "cgi: applying config via reboot"
+sync
+reboot
+REBOOTEOF
+    chmod +x "$REBOOT_SH"
+    start-stop-daemon -S -b -x "$REBOOT_SH" -m -p /var/run/meshctl-setup-reboot.pid >/dev/null 2>&1
     return 0
 }
 
@@ -492,7 +455,7 @@ fi
 # POST：执行动作
 case "$action" in
     create)
-        if create_network "$lan_ip" "$dhcp_start" "$dhcp_limit" "$ssid2" "$key2" "$ssid5" "$key5" "$ch2" "$ch5" "$root_pass"; then show_status; else
+        if create_network "$lan_ip" "$dhcp_start" "$dhcp_limit" "$ssid2" "$key2" "$ssid5" "$key5" "$ch2" "$ch5" "$root_pass"; then show_status reboot; else
             html_header
             echo '<h1>提交失败</h1><div class="msg err">LAN 地址或参数不合法（IP 需为 x.x.x.x，DHCP 起始/数量需为数字，WiFi 名称密码不能空）。</div>'
             echo '<p><a href="/cgi-bin/setup?action=create">← 返回重试</a></p>'
@@ -500,7 +463,7 @@ case "$action" in
         fi
         ;;
     join)
-        if join_network "$ssid" "$key"; then show_status; else
+        if join_network "$ssid" "$key"; then show_status join; else
             html_header
             echo '<h1>提交失败</h1><div class="msg err">WiFi 名称不能为空，或本机无 2.4G 射频。</div>'
             echo '<p><a href="/cgi-bin/setup?action=join">← 返回重试</a></p>'

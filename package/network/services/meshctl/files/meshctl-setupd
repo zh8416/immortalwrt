@@ -226,6 +226,16 @@ setup_cleanup() {
 setupd_main() {
     log "setupd start (configured=$(meshctl_get configured), setup_enabled=$(meshctl_get setup_enabled))"
 
+    # 关键守卫（2026-12-13 实机）：finish 脚本写 configured=1 的同时，procd 可能
+    # 正把 setupd respawn 拉起。若不在这里拦截，respawn 的 setupd 会读不到/忽略
+    # configured=1 继续执行 setup_network_start/setup_wifi_start，把 br-lan 改回
+    # 192.168.5.1、重建 setup AP——于是配网"完成"后 LAN 停在 192.168.5.1、setup
+    # WiFi 一直挂着。must 在动手前判断：已配置或已禁用就直接退出。
+    if ! should_run; then
+        log "should_run=false (configured or disabled), exiting without touching network"
+        return 0
+    fi
+
     # 等待网络栈就绪再搭配网窗口。setupd 由 procd 在启动早期拉起（START=88），
     # 此时 netifd/bridge/radio 可能尚未就绪，ifup/wifi reload 会等待或失败，
     # 串行执行还会拖慢甚至卡住初始化（2026-12-13 实机：配网 AP/dnsmasq 没建起）。
