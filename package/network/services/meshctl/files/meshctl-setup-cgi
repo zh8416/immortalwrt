@@ -97,12 +97,37 @@ show_create_form() {
     [ -n "$dhstart" ] || dhstart="100"
     local dhlimit=$(uci -q get meshctl.cfg.setup_dhcp_limit)
     [ -n "$dhlimit" ] || dhlimit="150"
+
+    # 动态检测 radio 数量和 band
+    local radio_list=""
+    local radio_count=0
+    local count_2g=0 count_5g=0
+    for r in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-device$/\1/p"); do
+        local band=$(uci -q get wireless.$r.band)
+        radio_list="$radio_list $r:$band"
+        radio_count=$((radio_count+1))
+        case "$band" in
+            2g) count_2g=$((count_2g+1)) ;;
+            5g) count_5g=$((count_5g+1)) ;;
+        esac
+    done
+
+    # 2.4G 配置（取第一个 2g radio）
     local ssid2=$(uci -q get meshctl.cfg.setup_ssid_2g)
     [ -n "$ssid2" ] || ssid2="OWRT-2.4G"
     local ch2=$(uci -q get meshctl.cfg.setup_ch_2g)
     [ -n "$ch2" ] || ch2="auto"
-    local ch5=$(uci -q get meshctl.cfg.setup_ch_5g)
-    [ -n "$ch5" ] || ch5="auto"
+
+    # 5G 配置：可能有多组
+    local ssid5_1=$(uci -q get meshctl.cfg.setup_ssid_5g_1)
+    [ -n "$ssid5_1" ] || ssid5_1="OWRT-5G"
+    local ch5_1=$(uci -q get meshctl.cfg.setup_ch_5g_1)
+    [ -n "$ch5_1" ] || ch5_1="auto"
+    local ssid5_2=$(uci -q get meshctl.cfg.setup_ssid_5g_2)
+    [ -n "$ssid5_2" ] || ssid5_2="OWRT-5G-2"
+    local ch5_2=$(uci -q get meshctl.cfg.setup_ch_5g_2)
+    [ -n "$ch5_2" ] || ch5_2="auto"
+
     cat <<EOF
 <h1>创建 Mesh 网络</h1>
 <p>本机将作为<b>主路由</b>。请设置 LAN 地址、WiFi 和管理密码，其他节点会加入这个网络。</p>
@@ -115,6 +140,10 @@ $MESH_NOTE
   <div><label>DHCP 起始</label><input name="dhcp_start" value="$dhstart" required></div>
   <div><label>DHCP 数量</label><input name="dhcp_limit" value="$dhlimit" required></div>
 </div>
+EOF
+
+    # 2.4G 部分
+    cat <<EOF
 <label>2.4G WiFi 名称</label>
 <input name="ssid_2g" value="$ssid2" required>
 <label>2.4G WiFi 密码</label>
@@ -127,19 +156,70 @@ $MESH_NOTE
   <option value="11"$([ "$ch2" = 11 ] && echo selected)>11</option>
   <option value="13"$([ "$ch2" = 13 ] && echo selected)>13</option>
 </select>
+EOF
+
+    # 5G 部分：根据 radio 数量动态生成
+    if [ $count_5g -ge 2 ]; then
+        # 双 5G 机型（如 BE10000）：分别配置两个 5G radio
+        cat <<EOF
+<hr style="margin:16px 0;border:none;border-top:1px solid #ddd">
+<p><b>5G 射频 1</b>（低频段，支持 160MHz）</p>
+<label>5G-1 WiFi 名称</label>
+<input name="ssid_5g_1" value="$ssid5_1" required>
+<label>5G-1 WiFi 密码</label>
+<input name="key_5g_1" type="password" required minlength="8" placeholder="至少 8 位">
+<label>5G-1 信道（36-64 低频段）</label>
+<select name="ch_5g_1">
+  <option value="auto"$([ "$ch5_1" = auto ] && echo selected)>自动</option>
+  <option value="36"$([ "$ch5_1" = 36 ] && echo selected)>36</option>
+  <option value="40"$([ "$ch5_1" = 40 ] && echo selected)>40</option>
+  <option value="44"$([ "$ch5_1" = 44 ] && echo selected)>44</option>
+  <option value="48"$([ "$ch5_1" = 48 ] && echo selected)>48</option>
+  <option value="52"$([ "$ch5_1" = 52 ] && echo selected)>52 (DFS)</option>
+  <option value="56"$([ "$ch5_1" = 56 ] && echo selected)>56 (DFS)</option>
+  <option value="60"$([ "$ch5_1" = 60 ] && echo selected)>60 (DFS)</option>
+  <option value="64"$([ "$ch5_1" = 64 ] && echo selected)>64 (DFS)</option>
+</select>
+
+<hr style="margin:16px 0;border:none;border-top:1px solid #ddd">
+<p><b>5G 射频 2</b>（高频段，避开低频段冲突）</p>
+<label>5G-2 WiFi 名称</label>
+<input name="ssid_5g_2" value="$ssid5_2" required>
+<label>5G-2 WiFi 密码</label>
+<input name="key_5g_2" type="password" required minlength="8" placeholder="至少 8 位">
+<label>5G-2 信道（149-165 高频段）</label>
+<select name="ch_5g_2">
+  <option value="auto"$([ "$ch5_2" = auto ] && echo selected)>自动</option>
+  <option value="149"$([ "$ch5_2" = 149 ] && echo selected)>149</option>
+  <option value="153"$([ "$ch5_2" = 153 ] && echo selected)>153</option>
+  <option value="157"$([ "$ch5_2" = 157 ] && echo selected)>157</option>
+  <option value="161"$([ "$ch5_2" = 161 ] && echo selected)>161</option>
+  <option value="165"$([ "$ch5_2" = 165 ] && echo selected)>165</option>
+</select>
+EOF
+    else
+        # 单 5G 机型：保持原样，信道范围 36-48, 149-161
+        cat <<EOF
 <label>5G WiFi 名称</label>
-<input name="ssid_5g" value="OWRT-5G" required>
+<input name="ssid_5g" value="$ssid5_1" required>
 <label>5G WiFi 密码</label>
 <input name="key_5g" type="password" required minlength="8" placeholder="至少 8 位">
 <label>5G 信道</label>
 <select name="ch_5g">
-  <option value="auto"$([ "$ch5" = auto ] && echo selected)>自动</option>
-  <option value="36"$([ "$ch5" = 36 ] && echo selected)>36</option>
-  <option value="44"$([ "$ch5" = 44 ] && echo selected)>44</option>
-  <option value="149"$([ "$ch5" = 149 ] && echo selected)>149</option>
-  <option value="157"$([ "$ch5" = 157 ] && echo selected)>157</option>
-  <option value="161"$([ "$ch5" = 161 ] && echo selected)>161</option>
+  <option value="auto"$([ "$ch5_1" = auto ] && echo selected)>自动</option>
+  <option value="36"$([ "$ch5_1" = 36 ] && echo selected)>36</option>
+  <option value="40"$([ "$ch5_1" = 40 ] && echo selected)>40</option>
+  <option value="44"$([ "$ch5_1" = 44 ] && echo selected)>44</option>
+  <option value="48"$([ "$ch5_1" = 48 ] && echo selected)>48</option>
+  <option value="149"$([ "$ch5_1" = 149 ] && echo selected)>149</option>
+  <option value="153"$([ "$ch5_1" = 153 ] && echo selected)>153</option>
+  <option value="157"$([ "$ch5_1" = 157 ] && echo selected)>157</option>
+  <option value="161"$([ "$ch5_1" = 161 ] && echo selected)>161</option>
 </select>
+EOF
+    fi
+
+    cat <<EOF
 <label>root 管理密码（留空则不设密码）</label>
 <input name="root_pass" type="password" placeholder="可选，留空=root 无密码">
 <button type="submit">完成设置并创建网络</button>
@@ -244,7 +324,9 @@ valid_ip() {
 
 # ---- 创建主路由 ----
 create_network() {
-    local lan_ip="$1" dhstart="$2" dhlimit="$3" ssid2="$4" key2="$5" ssid5="$6" key5="$7" ch2="$8" ch5="$9" root_pass="${10}"
+    local lan_ip="$1" dhstart="$2" dhlimit="$3" ssid2="$4" key2="$5" \
+          ssid5_1="$6" key5_1="$7" ch5_1="$8" \
+          ssid5_2="$9" key5_2="${10}" ch5_2="${11}" root_pass="${12}"
 
     valid_ip "$lan_ip" || { log "invalid lan_ip: $lan_ip"; return 1; }
     case "$dhstart" in ''|*[!0-9]*) return 1 ;; esac
@@ -264,7 +346,10 @@ create_network() {
     uci -q set meshctl.cfg.setup_dhcp_limit="$dhlimit"
     uci -q set meshctl.cfg.setup_ssid_2g="$ssid2"
     uci -q set meshctl.cfg.setup_ch_2g="$ch2"
-    uci -q set meshctl.cfg.setup_ch_5g="$ch5"
+    uci -q set meshctl.cfg.setup_ssid_5g_1="$ssid5_1"
+    uci -q set meshctl.cfg.setup_ch_5g_1="$ch5_1"
+    uci -q set meshctl.cfg.setup_ssid_5g_2="$ssid5_2"
+    uci -q set meshctl.cfg.setup_ch_5g_2="$ch5_2"
     uci commit meshctl
 
     # LAN 静态地址 + 掩码
@@ -315,20 +400,24 @@ create_network() {
                 ;;
             5g)
                 r5_idx=$((r5_idx+1))
-                local ssid5_eff="$ssid5"
-                [ $r5_idx -gt 1 ] && ssid5_eff="${ssid5}-${r5_idx}"
+                local ssid5_eff key5 ch5
+                if [ $r5_idx -eq 1 ]; then
+                    ssid5_eff="$ssid5_1"
+                    key5="$key5_1"
+                    ch5="$ch5_1"
+                else
+                    ssid5_eff="$ssid5_2"
+                    key5="$key5_2"
+                    ch5="$ch5_2"
+                fi
+                [ -n "$ssid5_eff" ] || ssid5_eff="OWRT-5G"
+                [ $r5_idx -gt 1 ] && case "$ssid5_eff" in *"-2"|*"-3") ;; *) ssid5_eff="${ssid5_eff}-${r5_idx}" ;; esac
                 uci -q set wireless.$sec.ssid="$ssid5_eff"
                 uci -q set wireless.$sec.key="$key5"
                 uci -q set wireless.$sec.encryption='psk2+ccmp'
                 uci -q set wireless.$sec.disabled='0'
-                # 信道分配：第一个 5G radio 用用户指定信道（或 auto），
-                # 第二个及之后固定在 149（U-NII-3 高频段，不与低频段冲突）。
-                # 修复（2026-12-13 实机 BE10000）：radio0 用 ch36+160MHz 时，
-                # radio1 若也用 ch36+80MHz 会频段重叠导致 CHANNEL_BANDWIDTH_MISMATCH。
                 if [ -n "$ch5" ] && [ "$ch5" != "auto" ]; then
-                    local _ch="$ch5"
-                    [ $r5_idx -gt 1 ] && _ch="149"
-                    uci -q set wireless.$r.channel="$_ch"
+                    uci -q set wireless.$r.channel="$ch5"
                 fi
                 ;;
         esac
@@ -436,10 +525,17 @@ if [ "$method" = "POST" ]; then
     dhcp_limit=$(get_field "$body" dhcp_limit)
     ssid2=$(urldecode "$(get_field "$body" ssid_2g)")
     key2=$(urldecode "$(get_field "$body" key_2g)")
-    ssid5=$(urldecode "$(get_field "$body" ssid_5g)")
-    key5=$(urldecode "$(get_field "$body" key_5g)")
+    # 双 5G 支持：优先读 ssid_5g_1/2，兼容旧版 ssid_5g
+    ssid5_1=$(urldecode "$(get_field "$body" ssid_5g_1)")
+    [ -n "$ssid5_1" ] || ssid5_1=$(urldecode "$(get_field "$body" ssid_5g)")
+    key5_1=$(urldecode "$(get_field "$body" key_5g_1)")
+    [ -n "$key5_1" ] || key5_1=$(urldecode "$(get_field "$body" key_5g)")
+    ch5_1=$(get_field "$body" ch_5g_1)
+    [ -n "$ch5_1" ] || ch5_1=$(get_field "$body" ch_5g)
+    ssid5_2=$(urldecode "$(get_field "$body" ssid_5g_2)")
+    key5_2=$(urldecode "$(get_field "$body" key_5g_2)")
+    ch5_2=$(get_field "$body" ch_5g_2)
     ch2=$(get_field "$body" ch_2g)
-    ch5=$(get_field "$body" ch_5g)
     root_pass=$(urldecode "$(get_field "$body" root_pass)")
 else
     action=$(get_field "${QUERY_STRING:-}" action)
@@ -472,7 +568,7 @@ fi
 # POST：执行动作
 case "$action" in
     create)
-        if create_network "$lan_ip" "$dhcp_start" "$dhcp_limit" "$ssid2" "$key2" "$ssid5" "$key5" "$ch2" "$ch5" "$root_pass"; then show_status reboot; else
+        if create_network "$lan_ip" "$dhcp_start" "$dhcp_limit" "$ssid2" "$key2" "$ssid5_1" "$key5_1" "$ch5_1" "$ssid5_2" "$key5_2" "$ch5_2" "$root_pass"; then show_status reboot; else
             html_header
             echo '<h1>提交失败</h1><div class="msg err">LAN 地址或参数不合法（IP 需为 x.x.x.x，DHCP 起始/数量需为数字，WiFi 名称密码不能空）。</div>'
             echo '<p><a href="/cgi-bin/setup?action=create">← 返回重试</a></p>'
