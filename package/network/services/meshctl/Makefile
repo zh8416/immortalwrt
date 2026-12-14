@@ -55,6 +55,7 @@ define Package/meshctl/install
 	$(INSTALL_BIN) ./files/meshctl-clients $(1)/usr/sbin/meshctl-clients
 	$(INSTALL_BIN) ./files/meshctl-setupd $(1)/usr/sbin/meshctl-setupd
 	$(INSTALL_BIN) ./files/meshctl-setup-cgi $(1)/usr/sbin/meshctl-setup-cgi
+	$(INSTALL_BIN) ./files/meshctl-rollback.sh $(1)/usr/sbin/meshctl-rollback
 
 	$(INSTALL_DIR) $(1)/usr/share/meshctl
 	$(INSTALL_DATA) ./files/meshctl-common.sh $(1)/usr/share/meshctl/meshctl-common.sh

@@ -102,7 +102,14 @@ meshctl_apply_config() {
         local old_key=$(uci -q get wireless.mesh_bh.key)
         [ "$old_key" = "$bh_key" ] || key_changed=1
         uci set wireless.mesh_bh.key="$bh_key"
-        uci set wireless.mesh_bh.mesh_id="$bh_ssid" 2>/dev/null
+        # 2026-12-14: WDS 模式写 ssid（sta 用），80211s 写 mesh_id（mesh 用）。
+        # 两种字段并存无害，但按协议写可避免 reload 时字段冲突。
+        if [ "$(meshctl_backhaul_proto)" = "wds" ]; then
+            uci set wireless.mesh_bh.ssid="$bh_ssid" 2>/dev/null
+            uci -q delete wireless.mesh_bh.mesh_id
+        else
+            uci set wireless.mesh_bh.mesh_id="$bh_ssid" 2>/dev/null
+        fi
         uci set wireless.mesh_bh.disabled='0'
         mesh_dev=$(uci -q get wireless.mesh_bh.device)
     fi
@@ -118,6 +125,8 @@ meshctl_apply_config() {
 
     if [ "$key_changed" = "1" ] && [ -n "$mesh_dev" ]; then
         meshctl_log "mesh key changed -> wifi reload $mesh_dev"
+        # 2026-12-14: 远程密钥变更属于"可能锁死"的操作，起 45s 确认器
+        [ -x /usr/sbin/meshctl-rollback ] && /usr/sbin/meshctl-rollback watch >/dev/null 2>&1
         wifi reload "$mesh_dev" >/dev/null 2>&1
     fi
 

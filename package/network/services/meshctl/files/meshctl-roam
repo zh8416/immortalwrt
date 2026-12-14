@@ -72,8 +72,19 @@ meshctl_steering_client() {
     local bssid=$(iw dev "$iface" info 2>/dev/null | grep "addr" | awk '{print $2}')
 
     if [ -n "$bssid" ]; then
-        meshctl_log "steering client $mac (rssi=$rssi) from $bssid via hostapd ubus"
-        # ubus call hostapd <iface> deauthenticate ...（简化：记录，实际引导由 dawn 完成）
+        # 2026-12-14: 真正发 11v BTM（参考 zte-meshd 参数模型 + roam.conf）。
+        # hostapd ubus 的 bss_transition_request 在 wpad-mesh-openssl 上可用；
+        # 若接口不存在（老版本/dawn 接管）则退回记录状态，不影响其它功能。
+        local btm_ok=0
+        ubus call "hostapd.$iface" bss_transition_request \
+            "{'addr':'0x$mac','dialog_token':'1','request_mode':1,'disassociation_imminent':0,'btm_list':[]}" \
+            >/dev/null 2>&1 && btm_ok=1
+        if [ "$btm_ok" = "1" ]; then
+            meshctl_log "steering client $mac (rssi=$rssi): 11v BTM sent from $bssid"
+        else
+            # BTM 不可用时的兜底：记录状态，等待 dawn/自然重关联
+            meshctl_log "steering client $mac: BTM unavailable, mark for natural roam"
+        fi
         meshctl_set_state "steered_$mac" "$(date +%s)"
     else
         meshctl_log "cannot get bssid for $iface, skip steering"

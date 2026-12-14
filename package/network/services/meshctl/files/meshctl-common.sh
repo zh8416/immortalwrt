@@ -53,6 +53,35 @@ meshctl_supports_mlo() {
     [ "$(meshctl_detect_wifi_driver)" = "ath12k" ]
 }
 
+# 检测 ath11k/ath12k 的 frame_mode 模块参数（2026-12-14，参考 ZWRT zte-meshd）
+# frame_mode=0 表示驱动支持 802.11s；非0或参数不存在则优先 4addr WDS。
+# 该参数依赖内核 patch，upstream 默认没有；读不到按 1（保守走 WDS）处理。
+meshctl_detect_frame_mode() {
+    local m f v
+    for m in ath11k ath12k; do
+        f="/sys/module/$m/parameters/frame_mode"
+        [ -r "$f" ] || continue
+        v=$(cat "$f" 2>/dev/null | tr -d ' \n')
+        [ -n "$v" ] && { echo "$v"; return 0; }
+    done
+    echo "1"
+}
+
+# 回程协议决策：80211s | wds
+# - UCI backhaul_proto 显式指定（80211s/wds）优先，作为现场逃生舱
+# - auto: ath12k(BE10000/BE7000) 固定 80211s —— 已实测 ESTAB + 0 丢包，绝不回归；
+#         ath11k(AX1800/AX3600) 按 frame_mode：0->80211s，否则 ->4addr WDS
+meshctl_backhaul_proto() {
+    local p=$(meshctl_get backhaul_proto)
+    case "$p" in
+        80211s|wds) echo "$p"; return 0 ;;
+    esac
+    local drv=$(meshctl_detect_wifi_driver)
+    [ "$drv" = "ath12k" ] && { echo "80211s"; return 0; }
+    local fm=$(meshctl_detect_frame_mode)
+    [ "$fm" = "0" ] && echo "80211s" || echo "wds"
+}
+
 # ============ UCI 配置读取（统一接口） ============
 # meshctl 配置节：meshctl.cfg
 #   role              = cap | re | auto
@@ -150,11 +179,19 @@ meshctl_backhaul_key() {
 # 参数：$1 = cap | re（决定 network 成员与 disabled 策略）
 meshctl_ensure_mesh_iface() {
     local role="$1"
-    local radio ch mesh_radio="" first_5g="" drv
+    local radio ch mesh_radio="" first_5g="" drv proto
 
-    # ath11k(AX1800/AX3600) 建不了 mesh（实测 RTNETLINK Not supported），跳过
+    # 2026-12-14: 旧代码一句 `ath11k && return 0` 把 AX1800 排除在无线回程之外。
+    # 现按回程协议分流：ath11k 默认走 4addr WDS（ztemeshd 思路），frame_mode=0
+    # 的机型仍可走 80211s；ath12k(BE 系列) 保持 80211s 不动。
     drv=$(meshctl_detect_wifi_driver)
-    [ "$drv" = "ath11k" ] && return 0
+    proto=$(meshctl_backhaul_proto)
+    meshctl_log "ensure_mesh: role=$role drv=$drv proto=$proto"
+
+    if [ "$proto" = "wds" ]; then
+        meshctl_ensure_wds_iface "$role"
+        return $?
+    fi
 
     # 选 5g radio：优先选没有 AP 的 radio（避免同 radio AP+mesh 冲突）
     # BE10000 有 radio0/radio1 两个 5G，radio0 跑 AP，radio1 应该跑 mesh
@@ -234,6 +271,94 @@ meshctl_ensure_mesh_iface() {
         else
             uci -q set wireless.mesh_bh.disabled="1"
         fi
+    fi
+    uci commit wireless
+    return 0
+}
+
+# 建 4-addr WDS 回程接口（ath11k / AX1800/AX3600）
+# 2026-12-14 参考 ZWRT zte-meshd 的 oem_direct_pair：
+#   RE: mode=sta + wds=1，复用 mesh_bh section（apply_config 下发的 key 直接生效）
+#   CAP: mode=ap + wds=1 + hidden=1，独立 wds_bh_ap section（默认关闭，UCI 开启）
+# 两端共用 bh_ssid/bh_key（和 80211s 同源，CAP 经 MQTT 下发），不新增字段。
+# 桥接：WDS 接口由 netifd 按 network=lan 自动加桥；uplinkd 只识别 mesh point，
+# 对 WDS 不生效 —— 因此 WDS 用于纯无线回程场景（无有线接上游），不成环。
+meshctl_ensure_wds_iface() {
+    local role="$1"
+    local radio ch mesh_radio="" first_5g="" sec
+    local key=$(meshctl_backhaul_key)
+    local ssid=$(meshctl_backhaul_ssid)
+
+    # 选 5G radio：优先无启用 AP 的 radio；CAP 的 WDS AP 改用第一个 5G（与业务 AP 共存）
+    for radio in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-device$/\1/p"); do
+        [ "$(uci -q get wireless.$radio.band)" = "5g" ] || continue
+        [ -z "$first_5g" ] && first_5g="$radio"
+        local has_ap=0
+        for sec in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-iface$/\1/p"); do
+            [ "$(uci -q get wireless.$sec.device)" = "$radio" ] || continue
+            [ "$(uci -q get wireless.$sec.mode)" = "ap" ] || continue
+            [ "$(uci -q get wireless.$sec.disabled)" = "1" ] && continue
+            has_ap=1; break
+        done
+        [ "$has_ap" = "0" ] && { mesh_radio="$radio"; break; }
+    done
+    [ -z "$mesh_radio" ] && mesh_radio="$first_5g"
+    [ -z "$mesh_radio" ] && { meshctl_log "ensure_wds: no 5g radio"; return 1; }
+
+    # 复用 80211s 的信道/带宽配置字段，两端必须一致
+    local wds_ch=$(uci -q get meshctl.cfg.backhaul_channel)
+    [ -z "$wds_ch" ] && wds_ch="149"
+    uci -q set wireless.$mesh_radio.channel="$wds_ch"
+    local wds_ht=$(uci -q get meshctl.cfg.backhaul_htmode)
+    [ -z "$wds_ht" ] && wds_ht="EHT80"
+    # ath11k 无 EHT，按驱动降级到 HE80
+    if [ "$(meshctl_detect_wifi_driver)" = "ath11k" ]; then
+        case "$wds_ht" in
+            EHT*) wds_ht="HE80" ;;
+        esac
+    fi
+    uci -q set wireless.$mesh_radio.htmode="$wds_ht"
+
+    if [ "$role" = "cap" ]; then
+        # CAP 默认不建 WDS AP（不影响 BE 现有 80211s 组网）；
+        # 要接 AX1800 时：`uci set meshctl.cfg.wds_backhaul=1 && uci commit`
+        [ "$(meshctl_get wds_backhaul)" = "1" ] || {
+            meshctl_log "ensure_wds: cap wds_backhaul disabled, skip"
+            return 0
+        }
+        uci -q delete wireless.wds_bh_ap
+        uci -q set wireless.wds_bh_ap=wifi-iface
+        uci -q set wireless.wds_bh_ap.device="$first_5g"
+        uci -q set wireless.wds_bh_ap.mode="ap"
+        uci -q set wireless.wds_bh_ap.wds="1"
+        uci -q set wireless.wds_bh_ap.hidden="1"
+        uci -q set wireless.wds_bh_ap.ssid="$ssid"
+        uci -q set wireless.wds_bh_ap.encryption="psk2+ccmp"
+        [ -n "$key" ] && uci -q set wireless.wds_bh_ap.key="$key"
+        uci -q set wireless.wds_bh_ap.network="lan"
+        uci -q set wireless.wds_bh_ap.disabled="0"
+        meshctl_log "ensure_wds: cap backhaul AP on $first_5g ssid=$ssid"
+    else
+        # RE：复用 mesh_bh section 建 4addr station，清掉 80211s 专属字段
+        if [ -z "$(uci -q get wireless.mesh_bh)" ]; then
+            uci -q set wireless.mesh_bh=wifi-iface
+        fi
+        uci -q delete wireless.mesh_bh.mesh_id
+        uci -q delete wireless.mesh_bh.mesh_fwding
+        uci -q set wireless.mesh_bh.device="$mesh_radio"
+        uci -q set wireless.mesh_bh.mode="sta"
+        uci -q set wireless.mesh_bh.wds="1"
+        uci -q set wireless.mesh_bh.ssid="$ssid"
+        uci -q set wireless.mesh_bh.encryption="psk2+ccmp"
+        [ -n "$key" ] && uci -q set wireless.mesh_bh.key="$key"
+        # WDS 由 netifd 加桥：纯无线回程场景下安全；不交给 uplinkd（它只认 mesh point）
+        uci -q set wireless.mesh_bh.network="lan"
+        if [ -n "$key" ] && [ -n "$(meshctl_get cap_ip)" ]; then
+            uci -q set wireless.mesh_bh.disabled="0"
+        else
+            uci -q set wireless.mesh_bh.disabled="1"
+        fi
+        meshctl_log "ensure_wds: re station on $mesh_radio ssid=$ssid"
     fi
     uci commit wireless
     return 0

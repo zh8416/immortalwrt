@@ -160,20 +160,32 @@ if [ -z "$(uci -q get wireless.mesh_bh)" ]; then
 	done
 	[ -z "$mesh_radio" ] && mesh_radio="$first_5g"
 
-	# ath11k(AX1800) 建不了 mesh 接口：实测 wifi reload 报
-	#   wpa_supplicant: Failed to bring up device phy0-mesh0: RTNETLINK answers: Not supported
-	# 这类机型只能做有线节点，跳过以免生成无效配置。
+	# 2026-12-14：ath11k(AX1800) 的 80211s 实测报 RTNETLINK Not supported，
+	# 但 4addr WDS 可行（参考 ZWRT zte-meshd）。这里 uci-defaults 早期不预判，
+	# 只按"显式非 wds"建 80211s section；ath11k 最终走 WDS 由 agent 启动后
+	# 调 meshctl_ensure_mesh_iface 分流建立（wireless 此时已就绪）。
 	mesh_drv=""
 	if [ -n "$mesh_radio" ]; then
 		mesh_phy=$(uci -q get wireless.$mesh_radio.phy)
 		[ -n "$mesh_phy" ] && mesh_drv=$(basename "$(readlink -f /sys/class/ieee80211/$mesh_phy/device/driver 2>/dev/null)" 2>/dev/null)
 	fi
-	# uci-defaults 早期 sysfs/phy 可能都读不到；用 board_name 兜底判断 ath11k，
-	# 否则 AX1800 会被当成支持 mesh 的机型、backhaul_enabled=0 也设不上。
 	case "$BOARD" in
 		*ax1800*|*ax3600*) mesh_drv="ath11k" ;;
 	esac
-	if [ -n "$mesh_radio" ] && [ "$mesh_drv" != "ath11k" ]; then
+	# frame_mode=0 的 ath11k 仍可走 80211s；其余 ath11k 留给 agent 建 WDS。
+	mesh_fm=""
+	for _m in ath11k ath12k; do
+		[ -r /sys/module/$_m/parameters/frame_mode ] || continue
+		mesh_fm=$(cat /sys/module/$_m/parameters/frame_mode 2>/dev/null | tr -d ' \n')
+		break
+	done
+	[ -n "$mesh_fm" ] || mesh_fm="1"
+	mesh_bh_proto=$(uci -q get meshctl.cfg.backhaul_proto)
+	[ -n "$mesh_bh_proto" ] || mesh_bh_proto="auto"
+	build_80211s=1
+	[ "$mesh_bh_proto" = "wds" ] && build_80211s=0
+	[ "$mesh_drv" = "ath11k" ] && [ "$mesh_fm" != "0" ] && [ "$mesh_bh_proto" = "auto" ] && build_80211s=0
+	if [ -n "$mesh_radio" ] && [ "$build_80211s" = "1" ]; then
 		mesh_key=$(uci -q get meshctl.cfg.bh_key)
 		if [ -z "$mesh_key" ] && [ "$MESHCTL_ROLE" = "cap" ]; then
 			# 只在 CAP 首启随机生成一次；RE 通过 MQTT 领取，绝不写死在镜像里
@@ -245,9 +257,12 @@ done
 uci -q commit wireless 2>/dev/null
 
 # ---------- 8. 纯有线节点标记 ----------
-# ath11k 建不了 mesh（见第 5 段），把 uplinkd 切到"只做地址自愈"模式，
-# 避免它在没有 mesh 接口时每 20s 触发一次 wifi up。
-if [ "$mesh_drv" = "ath11k" ]; then
+# 2026-12-14：ath11k 现在可能走 4addr WDS 无线回程（见第 5 段），
+# 不能再无条件把 backhaul_enabled 设 0。仅当"明确不走无线回程"时才禁用：
+#   - backhaul_proto 显式非 wds 且 frame_mode!=0（本机走不了 80211s）
+#   - 或者设备 role=re 但 backhaul_enabled 被手动设 0
+# 默认保持 1，让 agent 按分流结果处理。
+if [ "$mesh_drv" = "ath11k" ] && [ "$mesh_fm" != "0" ] && [ "$mesh_bh_proto" != "wds" ]; then
 	uci -q set meshctl.cfg.backhaul_enabled='0'
 	uci -q commit meshctl
 fi

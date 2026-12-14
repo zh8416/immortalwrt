@@ -11,6 +11,8 @@ PROG=/usr/sbin/meshctl-agent
 
 start_service() {
 	. /usr/share/meshctl/meshctl-common.sh 2>/dev/null
+	# 2026-12-14: 开机自检——上次远程配置若未确认（含断电），先回滚再启动
+	[ -x /usr/sbin/meshctl-rollback ] && /usr/sbin/meshctl-rollback recover >/dev/null 2>&1
 
 	local role=""
 	role=$(meshctl_resolve_role 2>/dev/null)
