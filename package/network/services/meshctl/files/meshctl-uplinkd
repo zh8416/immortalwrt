@@ -216,6 +216,14 @@ START_TS=$(date +%s)
 last_wifi_try=0
 last_peer_ok=0
 while true; do
+    # 初始化期（configured!=1）完全不碰 wifi/桥：此时 setupd 正在开 setup AP，
+    # 任何 wifi up / 加桥都会踢掉 setup WiFi、导致手机向导走不完
+    # （2026-12-14 实机：uplinkd 每 20s wifi up，setup WiFi 10 秒断）。
+    # 配网收尾 reboot 后 configured=1，本守护才真正开始管理回程。
+    if [ "$(uci -q get meshctl.cfg.configured)" != "1" ]; then
+        sleep 1
+        continue
+    fi
     # mesh 接口可能因 radio reload 重建，定期重探
     if [ -z "$MESH_IF" ] || [ ! -e "/sys/class/net/$MESH_IF" ]; then
         MESH_IF=$(detect_mesh_if)

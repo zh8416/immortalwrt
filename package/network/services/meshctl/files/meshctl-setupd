@@ -232,13 +232,28 @@ setup_cleanup() {
     local REBOOT_SH="/tmp/meshctl-setup-reboot.sh"
     cat > "$REBOOT_SH" <<'REBOOTEOF'
 #!/bin/sh
-sleep 8
+# 脱离父会话：setupd return 0 后 procd 可能 respawn 并带走其子进程，
+# 必须先关掉 stdin/stdout/stderr，再用 setsid 独立成会话。
+exec </dev/null >/dev/null 2>&1
 logger -t meshctl-setupd "setup cleanup: applying config via reboot"
+sleep 8
 sync
 reboot
+# 兜底：部分精简固件 /sbin/reboot 在早期启动阶段可能返回失败，
+# 再强制重启一次，确保 reboot 一定发生（2026-12-14 实机 bug）。
+sleep 3
+sync
+reboot -f
 REBOOTEOF
     chmod +x "$REBOOT_SH"
-    start-stop-daemon -S -b -x "$REBOOT_SH" -m -p /var/run/meshctl-setup-reboot.pid >/dev/null 2>&1
+    # 不用 start-stop-daemon -b -x：实测该精简固件没拉起后台脚本
+    # （脚本滞留 /tmp、uptime 不归零、日志无 "applying config via reboot"）。
+    # setsid 脱离终端；没有 setsid 时用子 shell 双 fork 兜底。
+    if command -v setsid >/dev/null 2>&1; then
+        setsid sh "$REBOOT_SH" >/dev/null 2>&1 &
+    else
+        ( sh "$REBOOT_SH" >/dev/null 2>&1 & )
+    fi
 }
 
 # ---- 主循环 ----
