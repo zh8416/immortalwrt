@@ -126,7 +126,9 @@ esac
 # configured=0 时跳过 LAN 地址覆盖，只保留 RE 的 cap_ip（join 流程需要）。
 if [ "$(uci -q get meshctl.cfg.configured)" != "1" ]; then
 	# 初始化模式：LAN 保持 192.168.5.1（第 1.5 段已设），只补 RE 的 cap_ip
-	[ "$MESHCTL_ROLE" = "re" ] && uci -q set meshctl.cfg.cap_ip='192.168.1.1'
+	# 不写死任何 CAP 地址：初始化模式留空，由 join 时从 setup_sta 的 DHCP
+	# 网关自动回填（见 meshctl-setup-cgi join_network）。agent 见空会待机等待。
+	[ "$MESHCTL_ROLE" = "re" ] && uci -q delete meshctl.cfg.cap_ip
 	uci -q commit meshctl
 else
 	if [ "$MESHCTL_ROLE" = "cap" ]; then
@@ -140,7 +142,9 @@ else
 		uci -q delete network.lan.dns
 		uci -q set network.lan.proto='dhcp'
 		uci -q set dhcp.lan.ignore='1'
-		uci -q set meshctl.cfg.cap_ip='192.168.1.1'
+		# 不写死 CAP 地址；configured=1 时 cap_ip 应由之前 join 回填。
+		# 若为空则留空，agent 会待机等待 setup 写入，避免误连固定地址。
+		[ -z "$(uci -q get meshctl.cfg.cap_ip)" ] && uci -q delete meshctl.cfg.cap_ip
 	fi
 	uci -q commit network
 	uci -q commit dhcp

@@ -522,12 +522,23 @@ join_network() {
             sleep 1
             local sta_ip=$(ifstatus setup_sta 2>/dev/null | sed -n 's/.*"address": "\([^"]*\)".*/\1/p' | head -1)
             [ -z "$sta_ip" ] && continue
+            # 根治：cap_ip 绝不写死任何固定 IP/网段。从 setup_sta 的 DHCP
+            # 应答里读网关 nexthop —— 它永远是 CAP 的真实地址，与 192.168/
+            # 10./172. 等具体网段无关。只有 CAP 真正联通时才可能拿到。
+            local cap_ip_gw=$(ifstatus setup_sta 2>/dev/null | sed -n 's/.*"nexthop": "\([^"]*\)".*/\1/p' | head -1)
+            if [ -n "$cap_ip_gw" ]; then
+                uci -q set meshctl.cfg.cap_ip="$cap_ip_gw"
+                uci -q commit meshctl
+                log "learned CAP IP from DHCP gateway: $cap_ip_gw"
+            fi
             local meshif mpeers=0
             meshif=$(iw dev 2>/dev/null | awk '/Interface/{n=$2} /type mesh point/{print n;exit}')
             [ -n "$meshif" ] && mpeers=$(iw dev "$meshif" station dump 2>/dev/null | grep -c '^Station ')
             [ "$mpeers" -gt 0 ] 2>/dev/null || continue
-            echo "done at $(date +%H:%M:%S) sta_ip=$sta_ip mesh=$meshif peers=$mpeers" > "$SETUP_STATE"
-            log "join success: sta_ip=$sta_ip mesh=$meshif peers=$mpeers"
+            # cap_ip 刚回填，重启 agent 让它立刻用新 CAP 地址订阅配置领密钥
+            killall meshctl-agent 2>/dev/null
+            echo "done at $(date +%H:%M:%S) sta_ip=$sta_ip cap_ip=$cap_ip_gw mesh=$meshif peers=$mpeers" > "$SETUP_STATE"
+            log "join success: sta_ip=$sta_ip cap_ip=$cap_ip_gw mesh=$meshif peers=$mpeers"
             exit 0
         done
         echo "failed at $(date +%H:%M:%S)" > "$SETUP_STATE"
