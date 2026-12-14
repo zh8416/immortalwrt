@@ -232,27 +232,46 @@ setup_cleanup() {
     local REBOOT_SH="/tmp/meshctl-setup-reboot.sh"
     cat > "$REBOOT_SH" <<'REBOOTEOF'
 #!/bin/sh
-# 脱离父会话：setupd return 0 后 procd 可能 respawn 并带走其子进程，
-# 必须先关掉 stdin/stdout/stderr，再用 setsid 独立成会话。
+# 脱离父会话：setupd return 0 后 procd 会 respawn 并带走其子进程，
+# 必须先关掉 stdin/stdout/stderr，再用 setsid -f 强制 fork 独立成会话。
 exec </dev/null >/dev/null 2>&1
 logger -t meshctl-setupd "setup cleanup: applying config via reboot"
 sleep 8
 sync
-reboot
-# 兜底：部分精简固件 /sbin/reboot 在早期启动阶段可能返回失败，
-# 再强制重启一次，确保 reboot 一定发生（2026-12-14 实机 bug）。
-sleep 3
+# 兜底：重启前再幂等写一遍收尾 UCI，防止并发 respawn / 进程互相覆盖
+# 导致"配网写了 dhcp 但重启后又变回 static 5.1、setup AP 没删"（2026-12-14 实机）。
+# 与 setup_cleanup 写的是同一份配置，重复写无害。
+if [ "$(uci -q get meshctl.cfg.configured)" = "1" ]; then
+    role=$(uci -q get meshctl.cfg.role)
+    if [ "$role" = "auto" ] && [ -n "$(uci -q get meshctl.cfg.cap_ip)" ]; then
+        role="re"
+    fi
+    if [ "$role" = "re" ]; then
+        uci -q set network.lan.proto='dhcp'
+        uci -q delete network.lan.ipaddr
+        uci -q delete network.lan.netmask
+        uci -q set dhcp.lan.ignore='1'
+        uci -q commit network
+        uci -q commit dhcp
+    fi
+    uci -q delete wireless.setup_ap
+    uci -q delete wireless.setup_sta
+    uci -q commit wireless
+    logger -t meshctl-setupd "reboot-time UCI re-apply done (role=$role)"
+fi
 sync
+# 精简固件的 /sbin/reboot 可能阻塞不返回，后面的 reboot -f 永远执行不到
+# （2026-12-14 实机：脚本停在 reboot、手动 reboot -f 才重启），直接用 -f。
 reboot -f
 REBOOTEOF
     chmod +x "$REBOOT_SH"
-    # 不用 start-stop-daemon -b -x：实测该精简固件没拉起后台脚本
-    # （脚本滞留 /tmp、uptime 不归零、日志无 "applying config via reboot"）。
-    # setsid 脱离终端；没有 setsid 时用子 shell 双 fork 兜底。
-    if command -v setsid >/dev/null 2>&1; then
-        setsid sh "$REBOOT_SH" >/dev/null 2>&1 &
+    # busybox setsid 不带 -f 时，调用者若为 pgrp leader 不会 fork，
+    # 脚本会随 setupd 退出被 procd respawn 清掉（日志无 "applying config"）。
+    # -f 强制 fork 脱离会话组；不支持时退回子 shell 双 fork。
+    if setsid -f true >/dev/null 2>&1; then
+        setsid -f sh "$REBOOT_SH" >/dev/null 2>&1 </dev/null &
     else
-        ( sh "$REBOOT_SH" >/dev/null 2>&1 & )
+        ( sh "$REBOOT_SH" >/dev/null 2>&1 </dev/null & )
     fi
 }
 
