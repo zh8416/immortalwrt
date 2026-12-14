@@ -262,7 +262,9 @@ uci -q commit wireless 2>/dev/null
 #   - backhaul_proto 显式非 wds 且 frame_mode!=0（本机走不了 80211s）
 #   - 或者设备 role=re 但 backhaul_enabled 被手动设 0
 # 默认保持 1，让 agent 按分流结果处理。
-if [ "$mesh_drv" = "ath11k" ] && [ "$mesh_fm" != "0" ] && [ "$mesh_bh_proto" != "wds" ]; then
+# 只在【显式强制 80211s】但本机 ath11k+frame_mode!=0（根本不支持）时才标记纯有线。
+# auto 模式下 ath11k 会走 WDS 无线回程，backhaul_enabled 必须保持 1。
+if [ "$mesh_drv" = "ath11k" ] && [ "$mesh_fm" != "0" ] && [ "$mesh_bh_proto" = "80211s" ]; then
 	uci -q set meshctl.cfg.backhaul_enabled='0'
 	uci -q commit meshctl
 fi

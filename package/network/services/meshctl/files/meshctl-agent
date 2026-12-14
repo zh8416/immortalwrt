@@ -82,6 +82,19 @@ meshctl_apply_config() {
     local hysteresis=$(echo "$config_json" | sed -n 's/.*"hysteresis":\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
     local roam_enabled=$(echo "$config_json" | sed -n 's/.*"roam_enabled":\([01]\).*/\1/p')
 
+    # 2026-12-14 修复：key_changed 必须在【任何写操作之前】判断。
+    # 旧代码放在 ensure_mesh_iface 之后，而 ensure 内部已把新 key 写进
+    # wireless.mesh_bh.key，导致 old_key==bh_key、key_changed 恒为 0，
+    # reload 与回滚确认器都永远不触发。
+    local key_changed=0
+    local old_key=$(uci -q get wireless.mesh_bh.key)
+    [ -n "$bh_key" ] && [ "$old_key" != "$bh_key" ] && key_changed=1
+    # 备份必须取"改动前"的配置：watch 中若重新 begin，cp 到的是已 commit 的
+    # 新配置，回滚等于把新配置重写一遍，完全失效。
+    if [ "$key_changed" = "1" ] && [ -x /usr/sbin/meshctl-rollback ]; then
+        /usr/sbin/meshctl-rollback begin >/dev/null 2>&1
+    fi
+
     # 回程参数（RE 真正要用的，P1 建 WDS 接口时读取）
     [ -n "$bh_ssid" ]  && uci set meshctl.cfg.bh_ssid="$bh_ssid"
     [ -n "$bh_key" ]   && uci set meshctl.cfg.bh_key="$bh_key"
@@ -93,14 +106,11 @@ meshctl_apply_config() {
     # 只在密钥真的变化时 reload 对应 radio：RE 的 mesh 不设 network，
     # netifd 不会把它塞回桥；uplinkd 会在接口重建后按有线状态重新决定桥成员，
     # 不会造成"有线+无线并存"成环。
-    local key_changed=0
     local mesh_dev=""
     # 保险：若 uci-defaults 早期没建成 mesh section（全新刷机必现），
     # 在收到 CAP 配置时补建，否则下面的 key 写入会静默失败、mesh 永远起不来。
     meshctl_ensure_mesh_iface "re" >/dev/null 2>&1
     if [ -n "$bh_key" ] && [ -n "$(uci -q get wireless.mesh_bh)" ]; then
-        local old_key=$(uci -q get wireless.mesh_bh.key)
-        [ "$old_key" = "$bh_key" ] || key_changed=1
         uci set wireless.mesh_bh.key="$bh_key"
         # 2026-12-14: WDS 模式写 ssid（sta 用），80211s 写 mesh_id（mesh 用）。
         # 两种字段并存无害，但按协议写可避免 reload 时字段冲突。
@@ -125,7 +135,8 @@ meshctl_apply_config() {
 
     if [ "$key_changed" = "1" ] && [ -n "$mesh_dev" ]; then
         meshctl_log "mesh key changed -> wifi reload $mesh_dev"
-        # 2026-12-14: 远程密钥变更属于"可能锁死"的操作，起 45s 确认器
+        # 2026-12-14: 远程密钥变更属于"可能锁死"的操作，起 45s 确认器。
+        # 备份已由上面的 begin 在改动前完成，watch 只负责起确认器。
         [ -x /usr/sbin/meshctl-rollback ] && /usr/sbin/meshctl-rollback watch >/dev/null 2>&1
         wifi reload "$mesh_dev" >/dev/null 2>&1
     fi

@@ -188,6 +188,14 @@ meshctl_ensure_mesh_iface() {
     proto=$(meshctl_backhaul_proto)
     meshctl_log "ensure_mesh: role=$role drv=$drv proto=$proto"
 
+    # 2026-12-14 修复：CAP 必须按【对端】能力提供回程，而不是只看自己。
+    # BE10000(CAP, ath12k) 自己走 80211s，但 AX1800(RE, ath11k) 只能走 4addr WDS。
+    # 所以 wds_backhaul=1 时 CAP 要同时提供 80211s mesh + 隐藏 WDS AP。
+    # 两者分处不同 radio（BE10000 双 5G：业务/WDS 在 radio0，mesh 在空闲 radio1）。
+    if [ "$role" = "cap" ] && [ "$proto" != "wds" ] && [ "$(meshctl_get wds_backhaul)" = "1" ]; then
+        meshctl_ensure_wds_iface "cap" >/dev/null 2>&1
+    fi
+
     if [ "$proto" = "wds" ]; then
         meshctl_ensure_wds_iface "$role"
         return $?
@@ -328,7 +336,13 @@ meshctl_ensure_wds_iface() {
         }
         uci -q delete wireless.wds_bh_ap
         uci -q set wireless.wds_bh_ap=wifi-iface
-        uci -q set wireless.wds_bh_ap.device="$first_5g"
+        # 2026-12-14 修复：WDS AP 必须落在上面已设好 channel/htmode 的 mesh_radio，
+        # 否则双 5G 机型 first_5g != mesh_radio，AP 跑业务信道、RE sta 跑 149 对不上。
+        # 仅当 CAP 自己走 80211s（ath12k 混组场景）时才退回 first_5g，避免与
+        # 同 radio 的 80211s mesh 冲突（ath12k 不支持 AP+mesh 共存）。
+        local wds_ap_dev="$mesh_radio"
+        [ "$(meshctl_backhaul_proto)" != "wds" ] && wds_ap_dev="$first_5g"
+        uci -q set wireless.wds_bh_ap.device="$wds_ap_dev"
         uci -q set wireless.wds_bh_ap.mode="ap"
         uci -q set wireless.wds_bh_ap.wds="1"
         uci -q set wireless.wds_bh_ap.hidden="1"
@@ -337,7 +351,7 @@ meshctl_ensure_wds_iface() {
         [ -n "$key" ] && uci -q set wireless.wds_bh_ap.key="$key"
         uci -q set wireless.wds_bh_ap.network="lan"
         uci -q set wireless.wds_bh_ap.disabled="0"
-        meshctl_log "ensure_wds: cap backhaul AP on $first_5g ssid=$ssid"
+        meshctl_log "ensure_wds: cap backhaul AP on $wds_ap_dev ssid=$ssid"
     else
         # RE：复用 mesh_bh section 建 4addr station，清掉 80211s 专属字段
         if [ -z "$(uci -q get wireless.mesh_bh)" ]; then

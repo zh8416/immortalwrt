@@ -56,8 +56,10 @@ meshctl_rollback_recover() {
 # 后台确认器：起一个子进程，CONFIRM_SEC 后检查 peer 是否 ESTAB，
 # 未 ESTAB 则回滚。由 agent 在 apply_config 成功后调用。
 meshctl_rollback_watch() {
-    rm -f "$PENDING" 2>/dev/null
-    meshctl_rollback_begin
+    # 2026-12-14 修复：备份必须由调用方在【改动 uci 之前】用 begin 完成。
+    # 这里绝不能重新 begin/rm PENDING —— 那样备份的是已 commit 的新配置，
+    # 回滚就失去意义。没有 pending 说明不是受控推送，直接跳过。
+    [ -f "$PENDING" ] || { logger -t meshctl "rollback: no pending backup, skip watch"; return 0; }
     (
         sleep "$CONFIRM_SEC"
         [ -f "$PENDING" ] || exit 0        # 已被 ack 清掉
@@ -67,8 +69,11 @@ meshctl_rollback_watch() {
         done
         # WDS 模式无 mesh point，改用 carrier/operstate 判断回程是否 up
         if [ "$est" = "0" ] && [ "$(meshctl_backhaul_proto)" = "wds" ]; then
+            # 2026-12-14 修复：不能看 operstate —— 业务 AP 接口恒 up，
+            # WDS 失联也会被误判成功。只有 sta 关联成功时
+            # `iw dev <iface> link` 才输出 "Connected to ..."。
             for m in $(iw dev 2>/dev/null | awk '/Interface/{n=$2} /type managed/{print n}'); do
-                [ "$(cat /sys/class/net/$m/operstate 2>/dev/null)" = "up" ] && est=1 && break
+                iw dev "$m" link 2>/dev/null | grep -q '^Connected to ' && est=1 && break
             done
         fi
         if [ "$est" = "0" ]; then
