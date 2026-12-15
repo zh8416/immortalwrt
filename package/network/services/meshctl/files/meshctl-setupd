@@ -234,50 +234,41 @@ setup_cleanup() {
     /etc/init.d/meshctl-setupd disable >/dev/null 2>&1
     log "configured=1, role=$role -> rebooting in 8s to apply"
 
-    local REBOOT_SH="/tmp/meshctl-setup-reboot.sh"
-    cat > "$REBOOT_SH" <<'REBOOTEOF'
-#!/bin/sh
-# 脱离父会话：setupd return 0 后 procd 会 respawn 并带走其子进程，
-# 必须先关掉 stdin/stdout/stderr，再用 setsid -f 强制 fork 独立成会话。
-exec </dev/null >/dev/null 2>&1
-logger -t meshctl-setupd "setup cleanup: applying config via reboot"
-sleep 8
-sync
-# 兜底：重启前再幂等写一遍收尾 UCI，防止并发 respawn / 进程互相覆盖
-# 导致"配网写了 dhcp 但重启后又变回 static 5.1、setup AP 没删"（2026-12-14 实机）。
-# 与 setup_cleanup 写的是同一份配置，重复写无害。
-# 2026-12-15: 无条件重写（能生成这个脚本就说明是配网成功触发，configured 必为 1）。
-# 去掉 if configured=1 判断，避免竞态把 configured 瞬间读成非 1 而跳过重写。
-role=$(uci -q get meshctl.cfg.role)
-if [ "$role" = "auto" ] && [ -n "$(uci -q get meshctl.cfg.cap_ip)" ]; then
-    role="re"
-fi
-if [ "$role" = "re" ]; then
-    uci -q set network.lan.proto='dhcp'
-    uci -q delete network.lan.ipaddr
-    uci -q delete network.lan.netmask
-    uci -q set dhcp.lan.ignore='1'
-    uci -q commit network
-    uci -q commit dhcp
-fi
-uci -q delete wireless.setup_ap
-uci -q delete wireless.setup_sta
-uci -q commit wireless
-logger -t meshctl-setupd "reboot-time UCI re-apply done (role=$role)"
-sync
-# 精简固件的 /sbin/reboot 可能阻塞不返回，后面的 reboot -f 永远执行不到
-# （2026-12-14 实机：脚本停在 reboot、手动 reboot -f 才重启），直接用 -f。
-reboot -f
-REBOOTEOF
-    chmod +x "$REBOOT_SH"
-    # busybox setsid 不带 -f 时，调用者若为 pgrp leader 不会 fork，
-    # 脚本会随 setupd 退出被 procd respawn 清掉（日志无 "applying config"）。
-    # -f 强制 fork 脱离会话组；不支持时退回子 shell 双 fork。
-    # 2026-12-15 实机铁证：本机 busybox setsid 不支持 -f（setsid -f true 返回 1），
-    # 旧 else 分支 `( sh & )` 没有 setsid，脚本随 setupd 退出被 procd respawn 清掉
-    # （日志 "applying config via reboot" 从不出现，reboot 从不发生）。
-    # 实测可行写法：双 fork + setsid（不带 -f），彻底脱离 setupd 会话组。
-    ( setsid sh "$REBOOT_SH" >/dev/null 2>&1 </dev/null & )
+    # ---- 配网收尾：同步热应用，不依赖 reboot（2026-12-15 定稿）----
+    # 起因：setupd 由 procd 用 cgroup 管理，退出后其会话内的后台 reboot 脚本被
+    # 清理；精简固件 busybox setsid 又不支持 -f，导致 reboot-to-apply 从未执行。
+    # uci-defaults 每次开机从只读 ROM 重跑，配网瞬间 configured 竞态读到 0 时
+    # 会把 LAN 写回 static 5.1、重建 setup AP —— 于是"配网写了 dhcp 却回退"。
+    # 解法：在 setupd 内同步把 UCI 变更应用到运行态，一步到位，全程不 reboot。
+    log "configured=1, role=$role -> applying config in-place (no reboot)"
+
+    if [ "$role" = "re" ]; then
+        # 1) 无线生效：删 setup AP、启用业务 SSID、mesh 配置就位
+        wifi reload >/dev/null 2>&1
+        # 2) 等 mesh peer 重新 ESTAB（wifi reload 会重建 mesh 接口）
+        _mi=""
+        w=0
+        while [ $w -lt 15 ]; do
+            _mi=$(iw dev 2>/dev/null | awk '/Interface/{n=$2} /type mesh point/{print n;exit}')
+            [ -n "$_mi" ] && iw dev "$_mi" station dump 2>/dev/null | grep -q '^Station ' && break
+            sleep 1; w=$((w+1))
+        done
+        log "hotapply: mesh_if=[$_mi] waited=${w}s"
+        # 3) mesh 口并入 br-lan：br-lan 的 DHCP 请求要经 mesh 到 CAP。
+        #    uplinkd 也管这件事，这里先幂等加一次，避免 ifup lan 时桥无上行口。
+        [ -n "$_mi" ] && brctl addif br-lan "$_mi" 2>/dev/null
+        # 4) br-lan 重新读 UCI 变成 dhcp client，经 mesh 从 CAP 拿 192.168.2.x
+        ifdown lan >/dev/null 2>&1
+        ifup lan >/dev/null 2>&1
+        # 5) dnsmasq 读新的 ignore=1，停掉旧的 192.168.5.x 地址池
+        /etc/init.d/dnsmasq restart >/dev/null 2>&1
+    else
+        wifi reload >/dev/null 2>&1
+    fi
+
+    # 6) 恢复主 LuCI 到 80（setup web 已由 setup_web_stop 停掉）
+    setup_restore_main
+    log "in-place apply done (role=$role), br-lan=$(ip -4 addr show br-lan 2>/dev/null | awk '/inet /{print $2}' | head -1)"
 }
 
 # ---- 主循环 ----
