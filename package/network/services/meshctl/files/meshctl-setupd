@@ -220,55 +220,17 @@ setup_cleanup() {
     uci -q commit wireless
 
     # ------------------------------------------------------------------
-    # 2026-12-13 实机定稿：join 收尾也改 reboot-to-apply（与 create 一致）。
-    # 之前在这里并发做 wifi reload / ifup lan / 恢复 LuCI，与 setupd/netifd
-    # respawn 抢着改网络，RE 会变成"mesh ESTAB 但无 IP、SSH 超时"的失联态
-    # （create 流程早已踩过同样的坑并靠 reboot 解决）。
-    # 现在收尾【只写 uci + 标记 configured + disable setupd + 延迟重启】。
-    # 重启时 configured=1 -> uci-defaults 不跑、setupd should_run 守卫直接退出、
-    # 所有服务（mesh/lan dhcp/uplinkd/agent）按新 uci 统一初始化，零并发竞争。
-    # 注意：这里【不做】wifi reload / ifup lan —— agent 在重启后会通过 MQTT
-    # 从 CAP 领到密钥+信道，uplinkd 按 mesh 回程把 mesh 加桥，br-lan 作为 dhcp
-    # client 经 mesh 从 CAP 拿 192.168.1.x，全链路在干净启动时一次成型。
+    # 2026-12-15 定稿：RE(join) 的收尾全部移到 meshctl-setup-cgi 的成功子shell。
+    # 原因：setupd 由 procd 用 cgroup 管理——在这里做热应用(wifi reload +
+    # ifdown/ifup lan)会与 meshctl-agent 的 key_changed reload 并发，且过早删
+    # 掉 setup_sta 断了 RE 到 CAP 的 IP/MQTT 通路，mesh 建链 3s 后 reason55
+    # 被拆，RE 变孤岛；更早的"后台 reboot 脚本"方案又被 procd cgroup 清理、
+    # 从未执行。CGI 进程不在 cgroup，已改为在那里写完整 UCI + 一次干净 reboot。
+    # 本函数只保留必要的 uci 收尾（上面已做），运行态应用交给重启统一完成；
+    # 绝不在此 wifi reload / ifdown-ifup，避免重蹈并发拆 mesh 的覆辙。
     rm -f "$SETUP_STATE"
     /etc/init.d/meshctl-setupd disable >/dev/null 2>&1
-    log "configured=1, role=$role -> rebooting in 8s to apply"
-
-    # ---- 配网收尾：同步热应用，不依赖 reboot（2026-12-15 定稿）----
-    # 起因：setupd 由 procd 用 cgroup 管理，退出后其会话内的后台 reboot 脚本被
-    # 清理；精简固件 busybox setsid 又不支持 -f，导致 reboot-to-apply 从未执行。
-    # uci-defaults 每次开机从只读 ROM 重跑，配网瞬间 configured 竞态读到 0 时
-    # 会把 LAN 写回 static 5.1、重建 setup AP —— 于是"配网写了 dhcp 却回退"。
-    # 解法：在 setupd 内同步把 UCI 变更应用到运行态，一步到位，全程不 reboot。
-    log "configured=1, role=$role -> applying config in-place (no reboot)"
-
-    if [ "$role" = "re" ]; then
-        # 1) 无线生效：删 setup AP、启用业务 SSID、mesh 配置就位
-        wifi reload >/dev/null 2>&1
-        # 2) 等 mesh peer 重新 ESTAB（wifi reload 会重建 mesh 接口）
-        _mi=""
-        w=0
-        while [ $w -lt 15 ]; do
-            _mi=$(iw dev 2>/dev/null | awk '/Interface/{n=$2} /type mesh point/{print n;exit}')
-            [ -n "$_mi" ] && iw dev "$_mi" station dump 2>/dev/null | grep -q '^Station ' && break
-            sleep 1; w=$((w+1))
-        done
-        log "hotapply: mesh_if=[$_mi] waited=${w}s"
-        # 3) mesh 口并入 br-lan：br-lan 的 DHCP 请求要经 mesh 到 CAP。
-        #    uplinkd 也管这件事，这里先幂等加一次，避免 ifup lan 时桥无上行口。
-        [ -n "$_mi" ] && brctl addif br-lan "$_mi" 2>/dev/null
-        # 4) br-lan 重新读 UCI 变成 dhcp client，经 mesh 从 CAP 拿 192.168.2.x
-        ifdown lan >/dev/null 2>&1
-        ifup lan >/dev/null 2>&1
-        # 5) dnsmasq 读新的 ignore=1，停掉旧的 192.168.5.x 地址池
-        /etc/init.d/dnsmasq restart >/dev/null 2>&1
-    else
-        wifi reload >/dev/null 2>&1
-    fi
-
-    # 6) 恢复主 LuCI 到 80（setup web 已由 setup_web_stop 停掉）
-    setup_restore_main
-    log "in-place apply done (role=$role), br-lan=$(ip -4 addr show br-lan 2>/dev/null | awk '/inet /{print $2}' | head -1)"
+    log "configured=1, role=$role -> apply handled by CGI clean reboot, no in-place reload"
 }
 
 # ---- 主循环 ----

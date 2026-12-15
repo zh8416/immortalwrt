@@ -272,9 +272,11 @@ meshctl_ensure_mesh_iface() {
         # RE 的 key 由 CAP 通过 MQTT 下发，这里先保持 disabled，等 apply_config
         # 收到密钥并写入后再启用（key_changed -> wifi reload）。
         uci -q delete wireless.mesh_bh.network
-        if [ -n "$key" ] && [ "$(meshctl_get cap_ip)" = "192.168.1.1" ]; then
-            # cap_ip 已指向上级、且本地已有 key（首启或已从 CAP 领过）：直接启用，
-            # 不必等下一次 MQTT 广播，缩短新设备入网时间。
+        # 2026-12-15 修复：原判断写死 cap_ip=192.168.1.1，用户 CAP 可为 10./172./
+        # 任意网段，导致 reboot 后 mesh 被禁用、只能等 MQTT 广播异步启用（时序不稳）。
+        # 改为 cap_ip 非空即启用——配网成功必然已回填 cap_ip，等价于"已指向上级"，
+        # 与 CAP 立即启用对称，且不依赖任何固定 IP。
+        if [ -n "$key" ] && [ -n "$(meshctl_get cap_ip)" ]; then
             uci -q set wireless.mesh_bh.disabled="0"
         else
             uci -q set wireless.mesh_bh.disabled="1"

@@ -535,10 +535,42 @@ join_network() {
             meshif=$(iw dev 2>/dev/null | awk '/Interface/{n=$2} /type mesh point/{print n;exit}')
             [ -n "$meshif" ] && mpeers=$(iw dev "$meshif" station dump 2>/dev/null | grep -c '^Station ')
             [ "$mpeers" -gt 0 ] 2>/dev/null || continue
-            # cap_ip 刚回填，重启 agent 让它立刻用新 CAP 地址订阅配置领密钥
-            killall meshctl-agent 2>/dev/null
+            # === RE 配网收尾（2026-12-15）：对齐 CAP create_network 的干净 reboot ===
+            # peer>0 证明 agent 已从 CAP 领到 bh_key 并 commit 到 flash，
+            # 重启后 agent 从 flash 读密钥重建 mesh，不需要 setup_sta 存活。
+            # 收尾必须在 CGI 进程做（不在 procd cgroup）；此前放 setupd 里热应用
+            # 会与 agent 的 wifi reload 并发、又过早删 setup_sta 断 IP 通路，
+            # 导致 mesh 建链 3s 后被 reason55 拆。这里只写 uci + 一次 reboot。
+            uci -q set network.lan.proto='dhcp'
+            uci -q delete network.lan.ipaddr
+            uci -q delete network.lan.netmask
+            uci -q set dhcp.lan.ignore='1'
+            uci commit network
+            uci commit dhcp
+            uci -q delete wireless.setup_ap
+            uci -q delete wireless.setup_sta
+            for sec in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-iface$/\1/p"); do
+                [ "$(uci -q get wireless.$sec.mode)" = "ap" ] || continue
+                case "$(uci -q get wireless.$sec.ssid)" in
+                    OWRT-Setup-*|owrt-mesh-bh*|wifiroam-bh*|MiMesh_*) continue ;;
+                esac
+                uci -q set wireless.$sec.disabled='0'
+            done
+            uci commit wireless
+            /etc/init.d/meshctl-setupd disable >/dev/null 2>&1
+            meshctl_mark_configured
             echo "done at $(date +%H:%M:%S) sta_ip=$sta_ip cap_ip=$cap_ip_gw mesh=$meshif peers=$mpeers" > "$SETUP_STATE"
-            log "join success: sta_ip=$sta_ip cap_ip=$cap_ip_gw mesh=$meshif peers=$mpeers"
+            log "join saved: sta_ip=$sta_ip cap_ip=$cap_ip_gw mesh=$meshif peers=$mpeers -> reboot in 8s"
+            REBOOT_SH="/tmp/meshctl-join-reboot.sh"
+            cat > "$REBOOT_SH" <<'REBOOTEOF'
+#!/bin/sh
+sleep 8
+logger -t meshctl-setupd "cgi: join applying config via reboot"
+sync
+reboot -f
+REBOOTEOF
+            chmod +x "$REBOOT_SH"
+            start-stop-daemon -S -b -x "$REBOOT_SH" -m -p /var/run/meshctl-join-reboot.pid >/dev/null 2>&1
             exit 0
         done
         echo "failed at $(date +%H:%M:%S)" > "$SETUP_STATE"
