@@ -3,7 +3,7 @@ name: Auto-Clean
 on:
   # 每天北京时间 03:00（UTC 19:00）先清缓存，完成后串联触发四版本编译
   schedule:
-    - cron: '0 5 * * *'
+    - cron: '0 3 * * *'
   workflow_dispatch:
 
 # 注意：与 OpenWRT-CI 不同，本项目 release 全部保留，不做任何 release/tag 删除
