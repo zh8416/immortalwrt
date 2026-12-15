@@ -174,6 +174,12 @@ setup_restore_main() {
 
 # ---- 收尾：配网成功后清理临时配置 ----
 setup_cleanup() {
+    # 2026-12-15: 先把 configured 标记为 1，再做任何网络 UCI 改动。
+    # 否则 procd respawn 的新 setupd 在 mark_configured 之前的窗口里读到
+    # configured=0 -> should_run=true -> 跑 setup_network_start() 把 br-lan
+    # 改回 static 192.168.5.1 并重建 setup AP（"配网写了 dhcp 却回退"真因）。
+    # 提前标记后所有 respawn 实例在 should_run() 守卫处直接退出。
+    meshctl_mark_configured
     log "cleanup: removing setup AP/sta, applying config via reboot"
     setup_web_stop
 
@@ -224,7 +230,6 @@ setup_cleanup() {
     # 注意：这里【不做】wifi reload / ifup lan —— agent 在重启后会通过 MQTT
     # 从 CAP 领到密钥+信道，uplinkd 按 mesh 回程把 mesh 加桥，br-lan 作为 dhcp
     # client 经 mesh 从 CAP 拿 192.168.1.x，全链路在干净启动时一次成型。
-    meshctl_mark_configured
     rm -f "$SETUP_STATE"
     /etc/init.d/meshctl-setupd disable >/dev/null 2>&1
     log "configured=1, role=$role -> rebooting in 8s to apply"
@@ -241,24 +246,24 @@ sync
 # 兜底：重启前再幂等写一遍收尾 UCI，防止并发 respawn / 进程互相覆盖
 # 导致"配网写了 dhcp 但重启后又变回 static 5.1、setup AP 没删"（2026-12-14 实机）。
 # 与 setup_cleanup 写的是同一份配置，重复写无害。
-if [ "$(uci -q get meshctl.cfg.configured)" = "1" ]; then
-    role=$(uci -q get meshctl.cfg.role)
-    if [ "$role" = "auto" ] && [ -n "$(uci -q get meshctl.cfg.cap_ip)" ]; then
-        role="re"
-    fi
-    if [ "$role" = "re" ]; then
-        uci -q set network.lan.proto='dhcp'
-        uci -q delete network.lan.ipaddr
-        uci -q delete network.lan.netmask
-        uci -q set dhcp.lan.ignore='1'
-        uci -q commit network
-        uci -q commit dhcp
-    fi
-    uci -q delete wireless.setup_ap
-    uci -q delete wireless.setup_sta
-    uci -q commit wireless
-    logger -t meshctl-setupd "reboot-time UCI re-apply done (role=$role)"
+# 2026-12-15: 无条件重写（能生成这个脚本就说明是配网成功触发，configured 必为 1）。
+# 去掉 if configured=1 判断，避免竞态把 configured 瞬间读成非 1 而跳过重写。
+role=$(uci -q get meshctl.cfg.role)
+if [ "$role" = "auto" ] && [ -n "$(uci -q get meshctl.cfg.cap_ip)" ]; then
+    role="re"
 fi
+if [ "$role" = "re" ]; then
+    uci -q set network.lan.proto='dhcp'
+    uci -q delete network.lan.ipaddr
+    uci -q delete network.lan.netmask
+    uci -q set dhcp.lan.ignore='1'
+    uci -q commit network
+    uci -q commit dhcp
+fi
+uci -q delete wireless.setup_ap
+uci -q delete wireless.setup_sta
+uci -q commit wireless
+logger -t meshctl-setupd "reboot-time UCI re-apply done (role=$role)"
 sync
 # 精简固件的 /sbin/reboot 可能阻塞不返回，后面的 reboot -f 永远执行不到
 # （2026-12-14 实机：脚本停在 reboot、手动 reboot -f 才重启），直接用 -f。
@@ -268,11 +273,11 @@ REBOOTEOF
     # busybox setsid 不带 -f 时，调用者若为 pgrp leader 不会 fork，
     # 脚本会随 setupd 退出被 procd respawn 清掉（日志无 "applying config"）。
     # -f 强制 fork 脱离会话组；不支持时退回子 shell 双 fork。
-    if setsid -f true >/dev/null 2>&1; then
-        setsid -f sh "$REBOOT_SH" >/dev/null 2>&1 </dev/null &
-    else
-        ( sh "$REBOOT_SH" >/dev/null 2>&1 </dev/null & )
-    fi
+    # 2026-12-15 实机铁证：本机 busybox setsid 不支持 -f（setsid -f true 返回 1），
+    # 旧 else 分支 `( sh & )` 没有 setsid，脚本随 setupd 退出被 procd respawn 清掉
+    # （日志 "applying config via reboot" 从不出现，reboot 从不发生）。
+    # 实测可行写法：双 fork + setsid（不带 -f），彻底脱离 setupd 会话组。
+    ( setsid sh "$REBOOT_SH" >/dev/null 2>&1 </dev/null & )
 }
 
 # ---- 主循环 ----
@@ -299,6 +304,13 @@ setupd_main() {
         sleep 1; w=$((w+1))
     done
     [ $w -ge 30 ] && log "WARN: br-lan still without IPv4 after 30s, proceeding anyway"
+
+    # 2026-12-15: 等待 br-lan 期间可能已配网完成（configured=1），醒来后必须
+    # 再检查一次，否则 setup_network_start() 会把刚写好的 dhcp 改回 static 5.1。
+    if ! should_run; then
+        log "should_run=false after br-lan wait, exiting without touching network"
+        return 0
+    fi
 
     local window=$(meshctl_get setup_window)
     [ -n "$window" ] || window=600
