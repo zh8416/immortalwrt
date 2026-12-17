@@ -1,9 +1,13 @@
 name: Auto-Clean
 
 on:
-  # 每天北京时间 03:00（UTC 19:00）先清缓存，完成后串联触发四版本编译
-  schedule:
-    - cron: '0 3 * * *'
+  # 【2026-12-17 临时调整】GitHub 自带 schedule 实际触发时间漂移严重
+  # （实测 Auto-Clean 在 UTC 00:00~14:00 之间不固定，导致四版本编译时间不统一）。
+  # 现停用自带定时，改由两台兜底机每天固定时间调用 workflow_dispatch 触发 Auto-Clean，
+  # 再由 Auto-Clean 完成后 workflow_run 串联四版本编译。
+  # 恢复方法：取消下面 schedule 两行注释；cron 为 UTC，北京 03:00 应写 '0 19 * * *'。
+  # schedule:
+  #   - cron: '0 3 * * *'
   workflow_dispatch:
 
 # 注意：与 OpenWRT-CI 不同，本项目 release 全部保留，不做任何 release/tag 删除
