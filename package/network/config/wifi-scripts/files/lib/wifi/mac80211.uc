@@ -90,9 +90,12 @@ function generate() {
 		let hostname = preset?.ssid || cfg.get_first('system', 'system', 'hostname') || 'OWRT';
 		let suffix = { '2G': '2.4G', '5G': first_channel >= 100 ? '5.8G' : '5.2G', '6G': '6G' }[band];
 		if (!preset) {
-			let vendor = split(board.model?.id || 'unknown', ',')[0];
-			vendor = uc(substr(vendor, 0, 1)) + substr(vendor, 1);
-			suffix = substr(vendor, 0, 32 - length(suffix) - 3) + '-' + suffix;
+			// OWRT-<Vendor>-<Model>-<Band>, e.g. OWRT-Xiaomi-BE7000-2.4G
+			let id = split(board.model?.id || 'unknown', ',');
+			let vendor = uc(substr(id[0], 0, 1)) + substr(id[0], 1);
+			let model = id[1] ? uc(id[1]) : '';
+			let mid = model ? vendor + '-' + model : vendor;
+			suffix = substr(mid, 0, 32 - length(suffix) - 3) + '-' + suffix;
 		}
 		let size = min(length(hostname), 31 - length(suffix));
 		// Ucode offsets count bytes, so trim the prefix at a UTF-8 boundary.
