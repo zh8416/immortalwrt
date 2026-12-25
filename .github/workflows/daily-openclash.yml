@@ -531,7 +531,7 @@ jobs:
             echo "- 编译结果：${{ needs.build.result }}"
             echo "- Release 发布：${{ needs.release.result }}"
             echo "- 产物：artifacts + **独立 GitHub Release**"
-            echo "- 构建记录：[#${{ GITHUB_RUN_NUMBER }}](${{ GITHUB_SERVER_URL }}/${{ GITHUB_REPOSITORY }}/actions/runs/${{ GITHUB_RUN_ID }})"
+            echo "- 构建记录：[#$GITHUB_RUN_NUMBER]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: PushPlus result notification
