@@ -13,7 +13,7 @@ on:
 # 注意：与 OpenWRT-CI 不同，本项目 release 全部保留，不做任何 release/tag 删除
 permissions:
   actions: write
-  contents: read
+  contents: write
 
 jobs:
   auto_clean:
@@ -73,3 +73,69 @@ jobs:
             echo "总量兜底：删除缓存 $oldest"
           done
           echo "清理完成，当前合计约 ${total_mb} MiB（release 未做任何删除）"
+
+  # ---------- 上游合并预检：每天只做一次，冲突则放弃、不 push、当日不编译 ----------
+  sync:
+    needs: auto_clean
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      can_build: ${{ steps.sync.outputs.can_build }}
+      upstream_sha: ${{ steps.sync.outputs.upstream_sha }}
+      result: ${{ steps.sync.outputs.result }}
+    steps:
+      - name: Checkout owrt
+        uses: actions/checkout@v4
+        with:
+          ref: owrt
+          fetch-depth: 0
+
+      - name: Merge upstream owrt (abort on any conflict)
+        id: sync
+        run: |
+          set -eo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/VIKINGYFY/immortalwrt.git 2>/dev/null || true
+          git fetch upstream owrt
+          UPSTREAM=$(git rev-parse upstream/owrt)
+          echo "upstream_sha=$UPSTREAM" >> "$GITHUB_OUTPUT"
+          echo "上游 owrt = $UPSTREAM"
+          echo "本地 HEAD = $(git rev-parse HEAD)"
+
+          BEFORE=$(git rev-parse HEAD)
+          CAN="true"
+          RESULT="up-to-date"
+
+          if git merge --no-edit --no-ff upstream/owrt; then
+            AFTER=$(git rev-parse HEAD)
+            if [ "$AFTER" != "$BEFORE" ]; then
+              git push origin HEAD:owrt
+              RESULT="merged"
+              echo "合并成功并已推送：$BEFORE -> $AFTER"
+            else
+              echo "已是最新，无需合并"
+            fi
+          else
+            echo "::warning::检测到上游合并冲突，整体放弃：不 push，当日不编译"
+            git merge --abort || true
+            echo "工作区已还原到 $(git rev-parse HEAD)"
+            CAN="false"
+            RESULT="conflict"
+          fi
+
+          mkdir -p sync-info
+          printf '%s\n' "$CAN" > sync-info/can_build.txt
+          printf '%s\n' "$UPSTREAM" > sync-info/upstream_sha.txt
+          printf '%s\n' "$RESULT" > sync-info/result.txt
+          echo "can_build=$CAN" >> "$GITHUB_OUTPUT"
+          echo "result=$RESULT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload sync result
+        uses: actions/upload-artifact@v4
+        with:
+          name: sync-result
+          path: sync-info/*
+          retention-days: 1
+          if-no-files-found: error
