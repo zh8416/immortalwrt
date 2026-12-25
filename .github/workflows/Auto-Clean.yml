@@ -10,7 +10,9 @@ on:
   #   - cron: '0 3 * * *'
   workflow_dispatch:
 
-# 注意：与 OpenWRT-CI 不同，本项目 release 全部保留，不做任何 release/tag 删除
+# Release 清理策略（与 OpenWRT-CI 同款）：Auto-Clean 只保留最新 12 条自动编译 Release（同步删对应 tag），
+# 不删除历史 workflow 运行记录；四个「每日固件编译」各发 1 条，故每轮编译后自动编译 Release 最多 16 条。
+# 无论一天执行几轮，每轮编译前都会先清回 12 条，不会累积超过 16 条。
 permissions:
   actions: write
   contents: write
@@ -139,3 +141,18 @@ jobs:
           path: sync-info/*
           retention-days: 1
           if-no-files-found: error
+
+  # ---------- Release 清理：保留最新 12 条自动编译 Release（同步删 tag），不动 workflow 历史 ----------
+  clean_releases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Delete old Releases (keep newest 12)
+        uses: ophub/delete-releases-workflows@main
+        with:
+          gh_token: ${{ secrets.GITHUB_TOKEN }}
+          delete_releases: true
+          releases_keep_latest: 12
+          releases_keep_keyword: v1.0./backup/
+          delete_tags: true
+          delete_workflows: false
