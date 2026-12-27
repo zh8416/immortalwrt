@@ -82,8 +82,13 @@ define KernelPackage/crypto-blake2b
   TITLE:=Support for BLAKE2b cryptographic hash function (RFC 7693)
   DEPENDS:=+kmod-crypto-hash
   KCONFIG:=CONFIG_CRYPTO_BLAKE2B
-  FILES:=$(LINUX_DIR)/crypto/blake2b_generic.ko
-  AUTOLOAD:=$(call AutoLoad,09,blake2b_generic)
+  ifeq ($(KERNEL_PATCHVER),7.3)
+    FILES:=$(LINUX_DIR)/crypto/blake2b.ko
+    AUTOLOAD:=$(call AutoLoad,09,blake2b)
+  else
+    FILES:=$(LINUX_DIR)/crypto/blake2b_generic.ko
+    AUTOLOAD:=$(call AutoLoad,09,blake2b_generic)
+  endif
   $(call AddDepends/crypto)
 endef
 
@@ -760,8 +765,14 @@ define KernelPackage/crypto-michael-mic
   TITLE:=Michael MIC keyed digest CryptoAPI module
   DEPENDS:=+kmod-crypto-hash
   KCONFIG:=CONFIG_CRYPTO_MICHAEL_MIC
-  FILES:=$(LINUX_DIR)/crypto/michael_mic.ko
-  AUTOLOAD:=$(call AutoLoad,09,michael_mic)
+  ifeq ($(KERNEL_PATCHVER),7.3)
+    # Linux 7.3 removed the standalone michael_mic CryptoAPI module
+    FILES:=
+    AUTOLOAD:=
+  else
+    FILES:=$(LINUX_DIR)/crypto/michael_mic.ko
+    AUTOLOAD:=$(call AutoLoad,09,michael_mic)
+  endif
   $(call AddDepends/crypto)
 endef
 
@@ -884,8 +895,13 @@ define KernelPackage/crypto-sha3
   TITLE:=SHA3 digest CryptoAPI module
   DEPENDS:=+kmod-crypto-hash
   KCONFIG:= CONFIG_CRYPTO_SHA3
-  FILES:=$(LINUX_DIR)/crypto/sha3_generic.ko
-  AUTOLOAD:=$(call AutoLoad,09,sha3_generic)
+  ifeq ($(KERNEL_PATCHVER),7.3)
+    FILES:=$(LINUX_DIR)/crypto/sha3.ko
+    AUTOLOAD:=$(call AutoLoad,09,sha3)
+  else
+    FILES:=$(LINUX_DIR)/crypto/sha3_generic.ko
+    AUTOLOAD:=$(call AutoLoad,09,sha3_generic)
+  endif
   $(call AddDepends/crypto)
 endef
 
