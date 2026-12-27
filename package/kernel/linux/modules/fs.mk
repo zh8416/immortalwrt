@@ -104,6 +104,10 @@ define KernelPackage/fs-smbfs-common
 	CONFIG_SMBFS
   FILES:= \
 	$(LINUX_DIR)/fs/smb/common/cifs_md4.ko
+  ifeq ($(KERNEL_PATCHVER),7.3)
+    # Linux 7.3 split smb_compress out of cifs into fs/smb/common
+    FILES+=$(LINUX_DIR)/fs/smb/common/smb_compress.ko
+  endif
 endef
 
 define KernelPackage/fs-smbfs-common/description
@@ -122,7 +126,13 @@ define KernelPackage/fs-cifs
 	CONFIG_CIFS_UPCALL=n
   FILES:= \
 	$(LINUX_DIR)/fs/smb/client/cifs.ko
-  AUTOLOAD:=$(call AutoLoad,30,cifs)
+  ifeq ($(KERNEL_PATCHVER),7.3)
+    # Linux 7.3 moved ARC4 into loadable lib/crypto/libarc4.ko used by cifs
+    FILES+=$(LINUX_DIR)/lib/crypto/libarc4.ko
+    AUTOLOAD:=$(call AutoLoad,30,cifs libarc4)
+  else
+    AUTOLOAD:=$(call AutoLoad,30,cifs)
+  endif
   $(call AddDepends/nls)
   DEPENDS+= \
     +kmod-fs-smbfs-common \
