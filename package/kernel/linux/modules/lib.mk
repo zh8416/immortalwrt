@@ -218,7 +218,11 @@ define KernelPackage/lib-raid6
   TITLE:=RAID6 algorithm support
   HIDDEN:=1
   KCONFIG:=CONFIG_RAID6_PQ
-  FILES:=$(LINUX_DIR)/lib/raid6/raid6_pq.ko
+  ifeq ($(KERNEL_PATCHVER),7.3)
+    FILES:=$(LINUX_DIR)/lib/raid/raid6/raid6_pq.ko
+  else
+    FILES:=$(LINUX_DIR)/lib/raid6/raid6_pq.ko
+  endif
   AUTOLOAD:=$(call AutoProbe,raid6_pq)
 endef
 
@@ -234,15 +238,21 @@ define KernelPackage/lib-xor
   TITLE:=XOR blocks algorithm support
   HIDDEN:=1
   KCONFIG:=CONFIG_XOR_BLOCKS
-ifneq ($(wildcard $(LINUX_DIR)/arch/$(LINUX_KARCH)/lib/xor-neon.ko),)
-  FILES:= \
-    $(LINUX_DIR)/crypto/xor.ko \
-    $(LINUX_DIR)/arch/$(LINUX_KARCH)/lib/xor-neon.ko
-  AUTOLOAD:=$(call AutoProbe,xor-neon xor)
-else
-  FILES:=$(LINUX_DIR)/crypto/xor.ko
-  AUTOLOAD:=$(call AutoProbe,xor)
-endif
+  ifeq ($(KERNEL_PATCHVER),7.3)
+    # Linux 7.3 moved xor under lib/raid/xor and folded xor-neon into xor.ko
+    FILES:=$(LINUX_DIR)/lib/raid/xor/xor.ko
+    AUTOLOAD:=$(call AutoProbe,xor)
+  else
+    ifneq ($(wildcard $(LINUX_DIR)/arch/$(LINUX_KARCH)/lib/xor-neon.ko),)
+      FILES:= \
+        $(LINUX_DIR)/crypto/xor.ko \
+        $(LINUX_DIR)/arch/$(LINUX_KARCH)/lib/xor-neon.ko
+      AUTOLOAD:=$(call AutoProbe,xor-neon xor)
+    else
+      FILES:=$(LINUX_DIR)/crypto/xor.ko
+      AUTOLOAD:=$(call AutoProbe,xor)
+    endif
+  endif
 endef
 
 define KernelPackage/lib-xor/description
