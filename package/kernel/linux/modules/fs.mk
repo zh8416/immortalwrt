@@ -126,13 +126,7 @@ define KernelPackage/fs-cifs
 	CONFIG_CIFS_UPCALL=n
   FILES:= \
 	$(LINUX_DIR)/fs/smb/client/cifs.ko
-  ifeq ($(KERNEL_PATCHVER),7.3)
-    # Linux 7.3 moved ARC4 into loadable lib/crypto/libarc4.ko used by cifs
-    FILES+=$(LINUX_DIR)/lib/crypto/libarc4.ko
-    AUTOLOAD:=$(call AutoLoad,30,cifs libarc4)
-  else
-    AUTOLOAD:=$(call AutoLoad,30,cifs)
-  endif
+  AUTOLOAD:=$(call AutoLoad,30,cifs)
   $(call AddDepends/nls)
   DEPENDS+= \
     +kmod-fs-smbfs-common \

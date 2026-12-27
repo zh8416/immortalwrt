@@ -728,7 +728,13 @@ define KernelPackage/crypto-manager
 	CONFIG_CRYPTO_MANAGER \
 	CONFIG_CRYPTO_MANAGER2
   FILES:=$(LINUX_DIR)/crypto/cryptomgr.ko
-  AUTOLOAD:=$(call AutoLoad,09,cryptomgr,1)
+  ifeq ($(KERNEL_PATCHVER),7.3)
+    # Linux 7.3 splits ARC4 library into libarc4.ko used by cifs, ppp_mppe and mac80211
+    FILES+=$(LINUX_DIR)/lib/crypto/libarc4.ko
+    AUTOLOAD:=$(call AutoLoad,09,cryptomgr libarc4,1)
+  else
+    AUTOLOAD:=$(call AutoLoad,09,cryptomgr,1)
+  endif
   $(call AddDepends/crypto)
 endef
 
