@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zh8416 <1652191269@qq.com>
+Date: Wed, 17 Dec 2026 21:00:00 +0800
+Subject: [PATCH] lib: restore uevent_next_seqnum() for Linux 7.3
+
+Linux 7.3 dropped both the prototype and implementation of
+uevent_next_seqnum(), while keeping the atomic64_t uevent_seqnum counter.
+gpio-button-hotplug still calls it for SEQNUM= in synthetic uevents.
+Restore prototype and wrapper so modpost resolves the symbol and the
+definition has a prior declaration (-Wmissing-prototypes).
+
+Signed-off-by: zh8416 <1652191269@qq.com>
+---
+ include/linux/kobject.h | 2 ++
+ lib/kobject_uevent.c    | 6 ++++++
+ 2 files changed, 8 insertions(+)
+
+--- a/include/linux/kobject.h
++++ b/include/linux/kobject.h
+@@ -288,6 +288,8 @@ int kobject_synth_uevent(struct kobject
+ __printf(2, 3)
+ int add_uevent_var(struct kobj_uevent_env *env, const char *format, ...);
+ 
++u64 uevent_next_seqnum(void);
++
+ int broadcast_uevent(struct sk_buff *skb, __u32 pid, __u32 group,
+ 		     gfp_t allocation);
+ 
+--- a/lib/kobject_uevent.c
++++ b/lib/kobject_uevent.c
+@@ -31,6 +31,12 @@
+ 
+ 
+ atomic64_t uevent_seqnum;
++
++u64 uevent_next_seqnum(void)
++{
++	return atomic64_inc_return(&uevent_seqnum);
++}
++EXPORT_SYMBOL_GPL(uevent_next_seqnum);
+ #ifdef CONFIG_UEVENT_HELPER
+ char uevent_helper[UEVENT_HELPER_PATH_LEN] = CONFIG_UEVENT_HELPER_PATH;
+ #endif

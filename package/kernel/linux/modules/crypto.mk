@@ -350,8 +350,14 @@ define KernelPackage/crypto-ghash
 	CONFIG_CRYPTO_GHASH \
 	CONFIG_CRYPTO_GHASH_ARM_CE \
 	CONFIG_CRYPTO_GHASH_ARM64_CE
-  FILES:=$(LINUX_DIR)/crypto/ghash-generic.ko
-  AUTOLOAD:=$(call AutoLoad,09,ghash-generic)
+  # Linux 7.3 replaced generic ghash with arm64 CE implementation
+  ifeq ($(KERNEL_PATCHVER),7.3)
+    FILES:=$(LINUX_DIR)/arch/arm64/crypto/ghash-ce.ko
+    AUTOLOAD:=$(call AutoLoad,09,ghash-ce)
+  else
+    FILES:=$(LINUX_DIR)/crypto/ghash-generic.ko
+    AUTOLOAD:=$(call AutoLoad,09,ghash-generic)
+  endif
   $(call AddDepends/crypto)
 endef
 

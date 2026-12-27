@@ -1,0 +1,18 @@
+--- a/include/linux/remoteproc.h
++++ b/include/linux/remoteproc.h
+@@ -177,6 +177,7 @@
+  * @node:	list node related to the rproc segment list
+  * @da:		device address of the segment
+  * @size:	size of the segment
++ * @io_ptr:	ptr to store the ioremapped dump segment
+  * @priv:	private data associated with the dump_segment
+  * @dump:	custom dump function to fill device memory segment associated
+  *		with coredump
+@@ -188,6 +189,7 @@
+ 	dma_addr_t da;
+ 	size_t size;
+ 
++	void *io_ptr;
+ 	void *priv;
+ 	void (*dump)(struct rproc *rproc, struct rproc_dump_segment *segment,
+ 		     void *dest, size_t offset, size_t size);

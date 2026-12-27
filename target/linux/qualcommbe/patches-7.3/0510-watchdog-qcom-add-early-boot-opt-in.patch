@@ -1,0 +1,90 @@
+From: Timofey Maykov <itnitro@gmail.com>
+Subject: [PATCH] watchdog: qcom-wdt: add an early boot opt-in
+
+A trial image must reset even when boot hangs before userspace can open the
+watchdog. Add a DT opt-in which starts the Qualcomm watchdog during probe.
+
+Do not mark the trial-started device WDOG_HW_RUNNING before registration.
+Linux 6.18.52 has CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y and
+CONFIG_WATCHDOG_OPEN_TIMEOUT=0, so that bit would make watchdog_dev ping it
+until KTIME_MAX and an early boot hang would never reset. The first userspace
+open calls the normal start path, which restarts the timer and then marks it
+active/running through the watchdog core.
+
+Keep the policy board-specific: without qcom,early-boot-watchdog the driver
+behaves exactly as before.  If registration fails, undo the trial start.  Set
+nowayout only after successful registration so a registered trial watchdog
+cannot later be stopped before the bootloader gets a chance to fall back.
+
+Signed-off-by: Timofey Maykov <itnitro@gmail.com>
+---
+--- a/Documentation/devicetree/bindings/watchdog/qcom-wdt.yaml
++++ b/Documentation/devicetree/bindings/watchdog/qcom-wdt.yaml
+@@ -74,8 +74,16 @@ properties:
+   cpu-offset:
+     $ref: /schemas/types.yaml#/definitions/uint32
+     description:
+       Per-CPU offset used when the timer is accessed without the CPU remapping
+       facilities. The offset is cpu-offset + (0x10000 * cpu-nr).
++
++  qcom,early-boot-watchdog:
++    type: boolean
++    description:
++      Start the watchdog during driver probe and keep it running with
++      nowayout enabled. This is intended for board-specific trial images
++      which must reset if boot stalls before userspace can take control of
++      the watchdog.
+ 
+   interrupts:
+     minItems: 1
+--- a/drivers/watchdog/qcom-wdt.c
++++ b/drivers/watchdog/qcom-wdt.c
+@@ -201,6 +201,7 @@ static int qcom_wdt_probe(struct platform_device *pdev)
+ 	struct device_node *np = dev->of_node;
+ 	const struct qcom_wdt_match_data *data;
+ 	u32 percpu_offset;
++	bool early_boot_watchdog;
+ 	int irq, ret;
+ 	struct clk *clk;
+ 
+@@ -272,5 +273,6 @@ static int qcom_wdt_probe(struct platform_device *pdev)
+ 	wdt->wdd.parent = dev;
+ 	wdt->layout = data->offset;
++	early_boot_watchdog = of_property_read_bool(np, "qcom,early-boot-watchdog");
+ 
+ 	if (readl(wdt_addr(wdt, WDT_STS)) & 1)
+ 		wdt->wdd.bootstatus = WDIOF_CARDRESET;
+@@ -289,15 +291,30 @@ static int qcom_wdt_probe(struct platform_device *pdev)
+ 	 * will stop the WDT, set timeouts as bootloader
+ 	 * might use different ones and set running bit
+ 	 * to inform the WDT subsystem to ping the WDT
++	 *
++	 * A board may also opt in to starting the watchdog here, before
++	 * userspace exists. Do not set WDOG_HW_RUNNING for that case: with
++	 * WATCHDOG_OPEN_TIMEOUT=0 the core would otherwise ping forever.
+ 	 */
+-	if (qcom_wdt_is_running(&wdt->wdd)) {
+-		qcom_wdt_start(&wdt->wdd);
++	if (early_boot_watchdog) {
++		ret = qcom_wdt_start(&wdt->wdd);
++		if (ret)
++			return ret;
++	} else if (qcom_wdt_is_running(&wdt->wdd)) {
++		qcom_wdt_start(&wdt->wdd);
+ 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+ 	}
+ 
+ 	ret = devm_watchdog_register_device(dev, &wdt->wdd);
+-	if (ret)
++	if (ret) {
++		if (early_boot_watchdog) {
++			qcom_wdt_stop(&wdt->wdd);
++		}
+ 		return ret;
++	}
++
++	if (early_boot_watchdog)
++		watchdog_set_nowayout(&wdt->wdd, true);
+ 
+ 	platform_set_drvdata(pdev, wdt);
+ 	return 0;

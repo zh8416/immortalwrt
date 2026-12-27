@@ -1,0 +1,562 @@
+--- a/drivers/net/phy/qcom/qca808x.c
++++ b/drivers/net/phy/qcom/qca808x.c
+@@ -73,10 +73,20 @@
+ #define QCA808X_MMD7_LED1_CTRL			0x8076
+ #define QCA808X_MMD7_LED1_FORCE_CTRL		0x8077
+ #define QCA808X_MMD7_LED0_CTRL			0x8078
+-#define QCA808X_MMD7_LED_CTRL(x)		(0x8078 - ((x) * 2))
+ 
+ #define QCA808X_MMD7_LED0_FORCE_CTRL		0x8079
+-#define QCA808X_MMD7_LED_FORCE_CTRL(x)		(0x8079 - ((x) * 2))
++
++static const u16 qca808x_mmd7_led_ctrl[] = {
++	QCA808X_MMD7_LED0_CTRL,
++	QCA808X_MMD7_LED1_CTRL,
++	QCA808X_MMD7_LED2_CTRL,
++};
++
++static const u16 qca808x_mmd7_led_force_ctrl[] = {
++	QCA808X_MMD7_LED0_FORCE_CTRL,
++	QCA808X_MMD7_LED1_FORCE_CTRL,
++	QCA808X_MMD7_LED2_FORCE_CTRL,
++};
+ 
+ #define QCA808X_MMD7_LED_POLARITY_CTRL		0x901a
+ /* QSDK sets by default 0x46 to this reg that sets BIT 6 for
+@@ -94,6 +104,34 @@
+ #define QCA8081_PHY_ID				0x004dd101
+ #define QCA8084_PHY_ID				0x004dd180
+ 
++static const u16 qca8084_mmd7_led_ctrl[] = {
++	QCA808X_MMD7_LED0_CTRL,
++	QCA808X_MMD7_LED2_CTRL,
++	QCA808X_MMD7_LED1_CTRL,
++};
++
++static const u16 qca8084_mmd7_led_force_ctrl[] = {
++	QCA808X_MMD7_LED0_FORCE_CTRL,
++	QCA808X_MMD7_LED2_FORCE_CTRL,
++	QCA808X_MMD7_LED1_FORCE_CTRL,
++};
++
++static u16 qca808x_led_ctrl_reg(struct phy_device *phydev, u8 index)
++{
++	if (phydev_id_compare(phydev, QCA8084_PHY_ID))
++		return qca8084_mmd7_led_ctrl[index];
++
++	return qca808x_mmd7_led_ctrl[index];
++}
++
++static u16 qca808x_led_force_ctrl_reg(struct phy_device *phydev, u8 index)
++{
++	if (phydev_id_compare(phydev, QCA8084_PHY_ID))
++		return qca8084_mmd7_led_force_ctrl[index];
++
++	return qca808x_mmd7_led_force_ctrl[index];
++}
++
+ #define QCA8084_MMD3_CDT_PULSE_CTRL		0x8075
+ #define QCA8084_CDT_PULSE_THRESH_VAL		0xa060
+ 
+@@ -136,6 +174,18 @@
+ /* QCA8084 integrates 4 PHYs, PCS0 and PCS1(includes PCS and XPCS). */
+ #define QCA8084_MDIO_DEVICE_NUM			7
+ 
++#define QCA8084_TLMM_GPIO_CFGN			0xc400000
++#define QCA8084_TLMM_GPIO_CFGN_FUNC_SEL		GENMASK(5, 2)
++#define QCA8084_TLMM_GPIO_OFFSET		0x1000
++#define QCA8084_TLMM_GPIO_CFG(pin) \
++	(QCA8084_TLMM_GPIO_CFGN + QCA8084_TLMM_GPIO_OFFSET * (pin))
++
++#define QCA8084_TLMM_CLK_GATE_EN		0xc500000
++#define QCA8084_TLMM_CLK_GATE_EN_CRIF_READ_EN	BIT(0)
++#define QCA8084_TLMM_CLK_GATE_EN_SUMMARY_INTR_EN \
++	BIT(1)
++#define QCA8084_TLMM_CLK_GATE_EN_AHB_HCLK_EN	BIT(2)
++
+ #define QCA8084_PCS_CFG				0xc90f014
+ #define QCA8084_PCS_ADDR0_MASK			GENMASK(4, 0)
+ #define QCA8084_PCS_ADDR1_MASK			GENMASK(9, 5)
+@@ -174,16 +224,31 @@
+ struct qca808x_priv {
+ 	int led_polarity_mode;
+ 	int channel_id;
++	bool has_channel_id;
+ 	struct qcom_phy_hw_stats hw_stats;
+ };
+ 
+ struct qca808x_shared_priv {
+-	bool config_initialized;
+ 	int package_mode;
+ 	struct clk *clk[PACKAGE_CLK_MAX];
+ 	struct mdio_device *mdiodev[2];	/* PCS and XPCS mdio device */
++	/* 10G-QXGMII XPCS was set up without a BaseR lock, see
++	 * qca8084_qxgmii_xpcs_redo(); per channel speed to restore after.
++	 */
++	bool xpcs_redo;
++	int ch_speed[4];
+ };
+ 
++/* Serialises the XPCS redo between the four PHYs of a package. */
++static DEFINE_MUTEX(qca8084_xpcs_redo_lock);
++
++/* Testing only: redo the XPCS setup on the first link up even when BaseR
++ * was already locked at attach time.
++ */
++static bool force_xpcs_redo;
++module_param(force_xpcs_redo, bool, 0444);
++MODULE_PARM_DESC(force_xpcs_redo, "Always set the QCA8084 XPCS up again on first link up");
++
+ static const char *const qca8084_package_clk_name[PACKAGE_CLK_MAX] = {
+ 	[APB_BRIDGE_CLK] =	"apb_bridge",
+ 	[AHB_CLK] =		"ahb",
+@@ -268,6 +333,61 @@
+ 	return ret;
+ };
+ 
++static int qca8084_led_pinmux_set(struct phy_device *phydev, u8 index)
++{
++	struct qca808x_priv *priv = phydev->priv;
++	int phy_index = phydev->mdio.addr - 1;
++	u32 pin, func;
++	int ret;
++
++	if (!phydev_id_compare(phydev, QCA8084_PHY_ID))
++		return 0;
++
++	if (index > 2)
++		return -EINVAL;
++
++	if (priv && priv->has_channel_id)
++		phy_index = priv->channel_id;
++
++	if (phy_index < 0 || phy_index > 3)
++		return -EINVAL;
++
++	ret = phy_set_bits_mmd(phydev, MDIO_MMD_AN,
++			       QCA808X_MMD7_LED_POLARITY_CTRL,
++			       QCA808X_LED_ACTIVE_HIGH);
++	if (ret)
++		return ret;
++
++	switch (index) {
++	case 0:
++		pin = 2 + phy_index;
++		func = 1;
++		break;
++	case 1:
++		pin = 16 + phy_index;
++		func = 1;
++		break;
++	case 2:
++		pin = 6 + phy_index;
++		func = (phy_index == 0 || phy_index == 3) ? 3 : 2;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	ret = qca8084_mii_modify(phydev, QCA8084_TLMM_CLK_GATE_EN, 0,
++				 QCA8084_TLMM_CLK_GATE_EN_CRIF_READ_EN |
++				 QCA8084_TLMM_CLK_GATE_EN_SUMMARY_INTR_EN |
++				 QCA8084_TLMM_CLK_GATE_EN_AHB_HCLK_EN);
++	if (ret)
++		return ret;
++
++	return qca8084_mii_modify(phydev, QCA8084_TLMM_GPIO_CFG(pin),
++				  QCA8084_TLMM_GPIO_CFGN_FUNC_SEL,
++				  FIELD_PREP(QCA8084_TLMM_GPIO_CFGN_FUNC_SEL,
++					     func));
++}
++
+ static int qca808x_phy_fast_retrain_config(struct phy_device *phydev)
+ {
+ 	int ret;
+@@ -377,6 +497,7 @@
+ 		return ret;
+ 
+ 	priv->channel_id = ch_id;
++	priv->has_channel_id = !ret;
+ 	phydev->priv = priv;
+ 
+ 	return 0;
+@@ -676,7 +797,7 @@
+ 	if (index > 2)
+ 		return -EINVAL;
+ 
+-	reg = QCA808X_MMD7_LED_FORCE_CTRL(index);
++	reg = qca808x_led_force_ctrl_reg(phydev, index);
+ 	return qca808x_led_reg_hw_control_enable(phydev, reg);
+ }
+ 
+@@ -700,12 +821,16 @@
+ 	if (index > 2)
+ 		return -EINVAL;
+ 
+-	reg = QCA808X_MMD7_LED_CTRL(index);
++	reg = qca808x_led_ctrl_reg(phydev, index);
+ 
+ 	ret = qca808x_led_parse_netdev(phydev, rules, &offload_trigger);
+ 	if (ret)
+ 		return ret;
+ 
++	ret = qca8084_led_pinmux_set(phydev, index);
++	if (ret)
++		return ret;
++
+ 	ret = qca808x_led_hw_control_enable(phydev, index);
+ 	if (ret)
+ 		return ret;
+@@ -722,7 +847,7 @@
+ 	if (index > 2)
+ 		return false;
+ 
+-	reg = QCA808X_MMD7_LED_FORCE_CTRL(index);
++	reg = qca808x_led_force_ctrl_reg(phydev, index);
+ 	return qca808x_led_reg_hw_control_status(phydev, reg);
+ }
+ 
+@@ -739,7 +864,7 @@
+ 	if (qca808x_led_hw_control_status(phydev, index))
+ 		return -EINVAL;
+ 
+-	reg = QCA808X_MMD7_LED_CTRL(index);
++	reg = qca808x_led_ctrl_reg(phydev, index);
+ 
+ 	val = phy_read_mmd(phydev, MDIO_MMD_AN, reg);
+ 	if (val & QCA808X_LED_TX_BLINK)
+@@ -769,7 +894,7 @@
+ 	if (index > 2)
+ 		return -EINVAL;
+ 
+-	reg = QCA808X_MMD7_LED_CTRL(index);
++	reg = qca808x_led_ctrl_reg(phydev, index);
+ 
+ 	return phy_clear_bits_mmd(phydev, MDIO_MMD_AN, reg,
+ 				  QCA808X_LED_PATTERN_MASK);
+@@ -784,13 +909,17 @@
+ 	if (index > 2)
+ 		return -EINVAL;
+ 
++	ret = qca8084_led_pinmux_set(phydev, index);
++	if (ret)
++		return ret;
++
+ 	if (!value) {
+ 		ret = qca808x_led_hw_control_reset(phydev, index);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
+-	reg = QCA808X_MMD7_LED_FORCE_CTRL(index);
++	reg = qca808x_led_force_ctrl_reg(phydev, index);
+ 	return qca808x_led_reg_brightness_set(phydev, reg, value);
+ }
+ 
+@@ -799,11 +928,16 @@
+ 				 unsigned long *delay_off)
+ {
+ 	u16 reg;
++	int ret;
+ 
+ 	if (index > 2)
+ 		return -EINVAL;
+ 
+-	reg = QCA808X_MMD7_LED_FORCE_CTRL(index);
++	ret = qca8084_led_pinmux_set(phydev, index);
++	if (ret)
++		return ret;
++
++	reg = qca808x_led_force_ctrl_reg(phydev, index);
+ 	return qca808x_led_reg_blink_set(phydev, reg, delay_on, delay_off);
+ }
+ 
+@@ -861,12 +995,7 @@
+ 
+ static int qca8084_package_clock_init(struct qca808x_shared_priv *shared_priv)
+ {
+-	static const unsigned int clocks[] = {
+-		SWITCH_CORE_CLK, APB_BRIDGE_CLK, AHB_CLK,
+-		SEC_CTRL_AHB_CLK, TLMM_CLK, TLMM_AHB_CLK, CNOC_AHB_CLK,
+-		MDIO_MASTER_AHB_CLK, MDIO_AHB_CLK,
+-	};
+-	int i, ret;
++	int ret;
+ 
+ 	/* Configure clock rate 312.5MHZ for the PHY package
+ 	 * APB bridge clock tree.
+@@ -875,25 +1004,46 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	for (i = 0; i < ARRAY_SIZE(clocks); i++) {
+-		/* The AHB source is changed after its upstream clocks are on. */
+-		if (clocks[i] == AHB_CLK) {
+-			ret = clk_set_rate(shared_priv->clk[AHB_CLK], 104170000);
+-			if (ret)
+-				goto disable_clocks;
+-		}
++	ret = clk_prepare_enable(shared_priv->clk[SWITCH_CORE_CLK]);
++	if (ret)
++		return ret;
+ 
+-		ret = clk_prepare_enable(shared_priv->clk[clocks[i]]);
+-		if (ret)
+-			goto disable_clocks;
+-	}
++	ret = clk_prepare_enable(shared_priv->clk[APB_BRIDGE_CLK]);
++	if (ret)
++		return ret;
+ 
+-	return 0;
++	/* Configure clock rate 104.17MHZ for the PHY package
++	 * AHB clock tree.
++	 */
++	ret = clk_set_rate(shared_priv->clk[AHB_CLK], 104170000);
++	if (ret)
++		return ret;
+ 
+-disable_clocks:
+-	while (i--)
+-		clk_disable_unprepare(shared_priv->clk[clocks[i]]);
+-	return ret;
++	ret = clk_prepare_enable(shared_priv->clk[AHB_CLK]);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(shared_priv->clk[SEC_CTRL_AHB_CLK]);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(shared_priv->clk[TLMM_CLK]);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(shared_priv->clk[TLMM_AHB_CLK]);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(shared_priv->clk[CNOC_AHB_CLK]);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(shared_priv->clk[MDIO_MASTER_AHB_CLK]);
++	if (ret)
++		return ret;
++
++	return clk_prepare_enable(shared_priv->clk[MDIO_AHB_CLK]);
+ }
+ 
+ static int qca8084_phy_package_config_init_once(struct phy_device *phydev)
+@@ -934,10 +1084,20 @@
+ 
+ 	/* Configure PCS working on 10G-QXGMII mode */
+ 	if (phydev->interface == PHY_INTERFACE_MODE_10G_QXGMII) {
++		int i;
++
+ 		ret = qca8084_qxgmii_set_mode(shared_priv->mdiodev[1],
+ 					      shared_priv->mdiodev[0]);
+ 		if (ret)
+ 			return ret;
++
++		for (i = 0; i < ARRAY_SIZE(shared_priv->ch_speed); i++)
++			shared_priv->ch_speed[i] = SPEED_UNKNOWN;
++
++		shared_priv->xpcs_redo = force_xpcs_redo ||
++			!qca8084_qxgmii_baser_up(shared_priv->mdiodev[1]);
++		if (shared_priv->xpcs_redo)
++			phydev_info(phydev, "QXGMII XPCS set up without BaseR lock, will redo it on first link up\n");
+ 	}
+ 
+ 	/* Initialize the PHY package clock and reset, which is the
+@@ -946,35 +1106,26 @@
+ 	return qca8084_package_clock_init(shared_priv);
+ }
+ 
+-static DEFINE_MUTEX(qca8084_package_init_lock);
+-
+-static int qca8084_phy_package_config_init(struct phy_device *phydev)
++static int qca8084_config_init(struct phy_device *phydev)
+ {
+-	struct qca808x_shared_priv *shared_priv = phy_package_get_priv(phydev);
+-	int ret = 0;
++	int ret;
+ 
+-	/* The package once bit is set before initialization runs. Serialize
+-	 * the sequence and publish completion only after every step succeeds,
+-	 * so another PHY neither skips a failure nor uses partial setup.
++	/* phylib preserves the EEE advertisement found at probe, and
++	 * this PHY advertises EEE out of reset. EEE trains badly with
++	 * some link partners (ISP ONTs at 1G were reported with rx CRC
++	 * errors and link flaps), and the MAC cannot signal LPI, so do
++	 * not advertise it by default. ethtool --set-eee can still turn
++	 * it on.
+ 	 */
+-	mutex_lock(&qca8084_package_init_lock);
+-	if (!shared_priv->config_initialized) {
++	linkmode_zero(phydev->advertising_eee);
++	phydev->eee_cfg.eee_enabled = false;
++	phydev->eee_cfg.tx_lpi_enabled = false;
++
++	if (phy_package_init_once(phydev)) {
+ 		ret = qca8084_phy_package_config_init_once(phydev);
+-		if (!ret)
+-			shared_priv->config_initialized = true;
++		if (ret)
++			return ret;
+ 	}
+-	mutex_unlock(&qca8084_package_init_lock);
+-
+-	return ret;
+-}
+-
+-static int qca8084_config_init(struct phy_device *phydev)
+-{
+-	int ret;
+-
+-	ret = qca8084_phy_package_config_init(phydev);
+-	if (ret)
+-		return ret;
+ 
+ 	if (phydev->interface == PHY_INTERFACE_MODE_10G_QXGMII)
+ 		__set_bit(PHY_INTERFACE_MODE_10G_QXGMII,
+@@ -982,6 +1133,14 @@
+ 	else
+ 		qca808x_fill_possible_interfaces(phydev);
+ 
++	if (phydev->interface == PHY_INTERFACE_MODE_10G_QXGMII) {
++		/* EEE negotiated on the copper side can disturb the QCA8084
++		 * QXGMII/XGMAC RX path, showing up as raw XGMAC CRC and
++		 * fragment errors. Keep QXGMII package links out of EEE.
++		 */
++		phy_disable_eee(phydev);
++	}
++
+ 	/* Configure the ADC to convert the signal using falling edge
+ 	 * instead of the default rising edge.
+ 	 */
+@@ -1048,6 +1207,36 @@
+ 			       phydev->speed == SPEED_1000 ?
+ 			       QCA8084_IPG_10_TO_11_EN : 0);
+ 
++		mutex_lock(&qca8084_xpcs_redo_lock);
++		if (phydev->link && shared_priv->xpcs_redo) {
++			int i;
++
++			ret = qca8084_qxgmii_xpcs_redo(shared_priv->mdiodev[1]);
++			if (ret) {
++				phydev_warn(phydev, "QXGMII BaseR still not locked (%d), nothing will be received on this package yet\n",
++					    ret);
++			} else {
++				shared_priv->xpcs_redo = false;
++				phydev_info(phydev, "QXGMII BaseR locked, XPCS set up again\n");
++				/* The XPCS reset cleared the channel setup of
++				 * ports that were already up.
++				 */
++				for (i = 0; i < ARRAY_SIZE(shared_priv->ch_speed); i++) {
++					if (i == priv->channel_id ||
++					    shared_priv->ch_speed[i] == SPEED_UNKNOWN)
++						continue;
++					qca8084_qxgmii_set_speed(shared_priv->mdiodev[1],
++								 shared_priv->mdiodev[0],
++								 i, shared_priv->ch_speed[i]);
++				}
++			}
++		}
++		if (priv->channel_id >= 0 &&
++		    priv->channel_id < ARRAY_SIZE(shared_priv->ch_speed))
++			shared_priv->ch_speed[priv->channel_id] =
++				phydev->link ? phydev->speed : SPEED_UNKNOWN;
++		mutex_unlock(&qca8084_xpcs_redo_lock);
++
+ 		qca8084_qxgmii_set_speed(shared_priv->mdiodev[1],
+ 					 shared_priv->mdiodev[0],
+ 					 priv->channel_id,
+@@ -1271,6 +1460,12 @@
+ 	.link_change_notify	= qca8084_link_change_notify,
+ 	.probe			= qca8084_probe,
+ 	.remove			= qca8084_remove,
++	.led_brightness_set	= qca808x_led_brightness_set,
++	.led_blink_set		= qca808x_led_blink_set,
++	.led_hw_is_supported	= qca808x_led_hw_is_supported,
++	.led_hw_control_set	= qca808x_led_hw_control_set,
++	.led_hw_control_get	= qca808x_led_hw_control_get,
++	.led_polarity_set	= qca808x_led_polarity_set,
+ }, };
+ 
+ module_phy_driver(qca808x_driver);
+--- a/drivers/net/phy/qcom/qca8084_serdes.c
++++ b/drivers/net/phy/qcom/qca8084_serdes.c
+@@ -429,8 +429,12 @@
+ 				xpcs_mdiodev,
+ 				MDIO_MMD_PCS, PCS_STATUS1);
+ 	if (ret) {
+-		dev_err(&xpcs_mdiodev->dev, "BaseR link failed!\n");
+-		return ret;
++		/* The BaseR link needs the SoC PCS to transmit, which only
++		 * happens once the port is opened. Do not fail the PHY
++		 * probe: the link comes up later.
++		 */
++		dev_warn(&xpcs_mdiodev->dev,
++			 "BaseR link not up yet (%d), continuing\n", ret);
+ 	}
+ 
+ 	/* Enable USXGMII mode */
+@@ -617,6 +621,46 @@
+ 	return 0;
+ }
+ 
++/* True when the XPCS receives a locked 10GBASE-R stream from the MAC side
++ * PCS (10GBASE-R receive link status, not latched).
++ */
++bool qca8084_qxgmii_baser_up(struct mdio_device *xpcs_mdiodev)
++{
++	int val;
++
++	val = mdiodev_c45_read(xpcs_mdiodev, MDIO_MMD_PCS, PCS_STATUS1);
++
++	return val >= 0 && (val & PCS_BASER_UP);
++}
++
++/* Run the XPCS part of the 10G-QXGMII setup again, once BaseR is locked.
++ *
++ * The package is set up from config_init, when the PHY is attached at MAC
++ * probe time. The MAC side PCS on IPQ9574 is only configured when the port
++ * is opened, many seconds later, so at attach time nothing transmits towards
++ * the XPCS yet unless the bootloader left the SoC UNIPHY running. On boards
++ * where it did not, BaseR cannot lock, and the USXGMII/QXGMII mode, AM
++ * interval and XPCS reset done without a lock leave the PHY to MAC direction
++ * dead: the MAC never receives a frame on any port while TX looks fine. Done
++ * again with the MAC side running, the same sequence works.
++ */
++int qca8084_qxgmii_xpcs_redo(struct mdio_device *xpcs_mdiodev)
++{
++	int ret, val;
++
++	/* The MAC side PCS is configured right before the first link up,
++	 * give the lock up to a second to settle.
++	 */
++	ret = read_poll_timeout(mdiodev_c45_read, val,
++				val >= 0 && (val & PCS_BASER_UP),
++				10000, 1000000, true, xpcs_mdiodev,
++				MDIO_MMD_PCS, PCS_STATUS1);
++	if (ret)
++		return ret;
++
++	return qca8084_xpcs_set_mode(xpcs_mdiodev);
++}
++
+ int qca8084_qxgmii_set_mode(struct mdio_device *xpcs_mdiodev,
+ 			    struct mdio_device *pcs_mdiodev)
+ {
+--- a/drivers/net/phy/qcom/qca8084_serdes.h
++++ b/drivers/net/phy/qcom/qca8084_serdes.h
+@@ -17,6 +17,8 @@
+ 					 struct mdio_device *pcs_mdiodev);
+ int qca8084_qxgmii_set_mode(struct mdio_device *xpcs_mdiodev,
+ 			    struct mdio_device *pcs_mdiodev);
++bool qca8084_qxgmii_baser_up(struct mdio_device *xpcs_mdiodev);
++int qca8084_qxgmii_xpcs_redo(struct mdio_device *xpcs_mdiodev);
+ void qca8084_qxgmii_set_speed(struct mdio_device *xpcs_mdiodev,
+ 			      struct mdio_device *pcs_mdiodev,
+ 			      int channel, int speed);

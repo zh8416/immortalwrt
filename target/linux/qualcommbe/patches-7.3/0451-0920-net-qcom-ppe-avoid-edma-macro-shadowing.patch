@@ -1,0 +1,107 @@
+From: Beam WRT maintainers
+Subject: [PATCH] net: qualcomm: ppe: avoid capturing EDMA macro arguments
+
+Evaluate descriptor and ring size arguments once without shadowing caller
+variables named desc or max. Keep both ring count definitions identical.
+
+--- a/drivers/net/ethernet/qualcomm/ppe/edma.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma.h
+@@ -32,9 +32,9 @@
+ #define EDMA_START_IFNUM   1
+ 
+ #define EDMA_DESC_AVAIL_COUNT(head, tail, _max) ({ \
+-			typeof(_max) (max) = (_max); \
++			__auto_type __edma_max = (_max); \
+ 			((((head) - (tail)) + \
+-			(max)) & ((max) - 1)); })
++			__edma_max) & (__edma_max - 1)); })
+ 
+ /**
+  * struct edma_err_stats - EDMA error stats
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
+@@ -42,9 +42,9 @@
+ #define EDMA_RXDESC_BUFFER_ADDR_GET(desc)	\
+ 				((u32)(le32_to_cpu((__force __le32)((desc)->word0))))
+ #define EDMA_RXDESC_OPAQUE_GET(_desc) ({ \
+-			typeof(_desc) (desc) = (_desc); \
+-			((uintptr_t)((u64)((desc)->word2) | \
+-			((u64)((desc)->word3) << 0x20))); })
++			__auto_type __edma_desc = (_desc); \
++			((uintptr_t)((u64)(__edma_desc->word2) | \
++			((u64)(__edma_desc->word3) << 0x20))); })
+ 
+ #define EDMA_RXDESC_SRCINFO_TYPE_PORTID		0x2000
+ #define EDMA_RXDESC_SRCINFO_TYPE_MASK		0xF000
+@@ -54,8 +54,8 @@
+ 
+ #define EDMA_RXDESC_PACKET_LEN_MASK		0x3FFFF
+ #define EDMA_RXDESC_PACKET_LEN_GET(_desc) ({ \
+-			typeof(_desc) (desc) = (_desc); \
+-			((le32_to_cpu((__force __le32)((desc)->word5))) & \
++			__auto_type __edma_desc = (_desc); \
++			((le32_to_cpu((__force __le32)(__edma_desc->word5))) & \
+ 			EDMA_RXDESC_PACKET_LEN_MASK); })
+ 
+ #define EDMA_RXDESC_MORE_BIT_MASK		0x40000000
+@@ -114,9 +114,9 @@
+ #endif
+ 
+ #define EDMA_RXFILL_OPAQUE_GET(_desc) ({ \
+-			typeof(_desc) (desc) = (_desc); \
+-			((uintptr_t)((u64)((desc)->word2) | \
+-			((u64)((desc)->word3) << 0x20))); })
++			__auto_type __edma_desc = (_desc); \
++			((uintptr_t)((u64)(__edma_desc->word2) | \
++			((u64)(__edma_desc->word3) << 0x20))); })
+ 
+ #define EDMA_RXFILL_PACKET_LEN_SET(desc, len)	{ \
+ 	(((desc)->word1) = (u32)((((u32)len) << EDMA_RXFILL_BUF_SIZE_SHIFT) & \
+@@ -131,9 +131,9 @@
+  * so endianness conversion is not needed.
+  */
+ #define EDMA_RXFILL_ENDIAN_SET(_desc) ({ \
+-	typeof(_desc) (desc) = (_desc); \
+-	cpu_to_le32s(&((desc)->word0)); \
+-	cpu_to_le32s(&((desc)->word1)); \
++	__auto_type __edma_desc = (_desc); \
++	cpu_to_le32s(&(__edma_desc->word0)); \
++	cpu_to_le32s(&(__edma_desc->word1)); \
+ })
+ 
+ /* RX DESC size shift to obtain index from descriptor pointer. */
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_tx.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_tx.h
+@@ -18,9 +18,9 @@
+ 						struct edma_txdesc_sec)
+ 
+ #define EDMA_DESC_AVAIL_COUNT(head, tail, _max) ({ \
+-			typeof(_max) (max) = (_max); \
++			__auto_type __edma_max = (_max); \
+ 			((((head) - (tail)) + \
+-			(max)) & ((max) - 1)); })
++			__edma_max) & (__edma_max - 1)); })
+ 
+ #define EDMA_TX_RING_SIZE               2048
+ #define EDMA_TX_RING_SIZE_MASK		(EDMA_TX_RING_SIZE - 1)
+@@ -164,13 +164,13 @@
+  * so endianness conversion is not needed.
+  */
+ #define EDMA_TXDESC_ENDIAN_SET(_desc)	({ \
+-	typeof(_desc) (desc) = (_desc); \
+-	cpu_to_le32s(&((desc)->word0)); \
+-	cpu_to_le32s(&((desc)->word1)); \
+-	cpu_to_le32s(&((desc)->word4)); \
+-	cpu_to_le32s(&((desc)->word5)); \
+-	cpu_to_le32s(&((desc)->word6)); \
+-	cpu_to_le32s(&((desc)->word7)); \
++	__auto_type __edma_desc = (_desc); \
++	cpu_to_le32s(&(__edma_desc->word0)); \
++	cpu_to_le32s(&(__edma_desc->word1)); \
++	cpu_to_le32s(&(__edma_desc->word4)); \
++	cpu_to_le32s(&(__edma_desc->word5)); \
++	cpu_to_le32s(&(__edma_desc->word6)); \
++	cpu_to_le32s(&(__edma_desc->word7)); \
+ })
+ 
+ /* EDMA Tx GSO status */

@@ -205,9 +205,16 @@ define KernelPackage/libphy
   KCONFIG:=CONFIG_PHYLIB \
 	   CONFIG_PHYLIB_LEDS=y \
 	   CONFIG_MDIO_BUS
-  FILES:=$(LINUX_DIR)/drivers/net/phy/libphy.ko \
-    $(LINUX_DIR)/drivers/net/phy/mdio-bus.ko
-  AUTOLOAD:=$(call AutoLoad,15,libphy mdio-bus,1)
+  # Linux 7.3 names the builtin module mdio_bus.ko (underscore)
+  ifeq ($(KERNEL_PATCHVER),7.3)
+    FILES:=$(LINUX_DIR)/drivers/net/phy/libphy.ko \
+      $(LINUX_DIR)/drivers/net/phy/mdio_bus.ko
+    AUTOLOAD:=$(call AutoLoad,15,libphy mdio_bus,1)
+  else
+    FILES:=$(LINUX_DIR)/drivers/net/phy/libphy.ko \
+      $(LINUX_DIR)/drivers/net/phy/mdio-bus.ko
+    AUTOLOAD:=$(call AutoLoad,15,libphy mdio-bus,1)
+  endif
 endef
 
 define KernelPackage/libphy/description

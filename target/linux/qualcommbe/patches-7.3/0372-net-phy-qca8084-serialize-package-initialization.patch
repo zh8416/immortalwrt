@@ -1,0 +1,128 @@
+--- a/drivers/net/phy/qcom/qca808x.c
++++ b/drivers/net/phy/qcom/qca808x.c
+@@ -178,6 +178,7 @@
+ };
+ 
+ struct qca808x_shared_priv {
++	bool config_initialized;
+ 	int package_mode;
+ 	struct clk *clk[PACKAGE_CLK_MAX];
+ 	struct mdio_device *mdiodev[2];	/* PCS and XPCS mdio device */
+@@ -860,7 +861,12 @@
+ 
+ static int qca8084_package_clock_init(struct qca808x_shared_priv *shared_priv)
+ {
+-	int ret;
++	static const unsigned int clocks[] = {
++		SWITCH_CORE_CLK, APB_BRIDGE_CLK, AHB_CLK,
++		SEC_CTRL_AHB_CLK, TLMM_CLK, TLMM_AHB_CLK, CNOC_AHB_CLK,
++		MDIO_MASTER_AHB_CLK, MDIO_AHB_CLK,
++	};
++	int i, ret;
+ 
+ 	/* Configure clock rate 312.5MHZ for the PHY package
+ 	 * APB bridge clock tree.
+@@ -869,46 +875,25 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = clk_prepare_enable(shared_priv->clk[SWITCH_CORE_CLK]);
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_prepare_enable(shared_priv->clk[APB_BRIDGE_CLK]);
+-	if (ret)
+-		return ret;
+-
+-	/* Configure clock rate 104.17MHZ for the PHY package
+-	 * AHB clock tree.
+-	 */
+-	ret = clk_set_rate(shared_priv->clk[AHB_CLK], 104170000);
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_prepare_enable(shared_priv->clk[AHB_CLK]);
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_prepare_enable(shared_priv->clk[SEC_CTRL_AHB_CLK]);
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_prepare_enable(shared_priv->clk[TLMM_CLK]);
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_prepare_enable(shared_priv->clk[TLMM_AHB_CLK]);
+-	if (ret)
+-		return ret;
++	for (i = 0; i < ARRAY_SIZE(clocks); i++) {
++		/* The AHB source is changed after its upstream clocks are on. */
++		if (clocks[i] == AHB_CLK) {
++			ret = clk_set_rate(shared_priv->clk[AHB_CLK], 104170000);
++			if (ret)
++				goto disable_clocks;
++		}
+ 
+-	ret = clk_prepare_enable(shared_priv->clk[CNOC_AHB_CLK]);
+-	if (ret)
+-		return ret;
++		ret = clk_prepare_enable(shared_priv->clk[clocks[i]]);
++		if (ret)
++			goto disable_clocks;
++	}
+ 
+-	ret = clk_prepare_enable(shared_priv->clk[MDIO_MASTER_AHB_CLK]);
+-	if (ret)
+-		return ret;
++	return 0;
+ 
+-	return clk_prepare_enable(shared_priv->clk[MDIO_AHB_CLK]);
++disable_clocks:
++	while (i--)
++		clk_disable_unprepare(shared_priv->clk[clocks[i]]);
++	return ret;
+ }
+ 
+ static int qca8084_phy_package_config_init_once(struct phy_device *phydev)
+@@ -961,15 +946,35 @@
+ 	return qca8084_package_clock_init(shared_priv);
+ }
+ 
+-static int qca8084_config_init(struct phy_device *phydev)
++static DEFINE_MUTEX(qca8084_package_init_lock);
++
++static int qca8084_phy_package_config_init(struct phy_device *phydev)
+ {
+-	int ret;
++	struct qca808x_shared_priv *shared_priv = phy_package_get_priv(phydev);
++	int ret = 0;
+ 
+-	if (phy_package_init_once(phydev)) {
++	/* The package once bit is set before initialization runs. Serialize
++	 * the sequence and publish completion only after every step succeeds,
++	 * so another PHY neither skips a failure nor uses partial setup.
++	 */
++	mutex_lock(&qca8084_package_init_lock);
++	if (!shared_priv->config_initialized) {
+ 		ret = qca8084_phy_package_config_init_once(phydev);
+-		if (ret)
+-			return ret;
++		if (!ret)
++			shared_priv->config_initialized = true;
+ 	}
++	mutex_unlock(&qca8084_package_init_lock);
++
++	return ret;
++}
++
++static int qca8084_config_init(struct phy_device *phydev)
++{
++	int ret;
++
++	ret = qca8084_phy_package_config_init(phydev);
++	if (ret)
++		return ret;
+ 
+ 	if (phydev->interface == PHY_INTERFACE_MODE_10G_QXGMII)
+ 		__set_bit(PHY_INTERFACE_MODE_10G_QXGMII,

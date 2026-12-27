@@ -1,0 +1,33 @@
+From: zh8416 <zh8416@example.com>
+Subject: [PATCH] of: fdt: append chosen bootargs-append to kernel cmdline
+
+Some Qualcomm BE7000 FIT images place additional kernel command line
+parameters in /chosen/bootargs-append instead of /chosen/bootargs.
+The vendor kernel reads this property during early DT scan, but the
+upstream-derived kernel used by this tree does not. As a result, boot
+parameters such as ubi.block= and root=/dev/ubiblock0_1 are dropped and
+the kernel panics with VFS: Unable to mount root fs on unknown-block(0,0).
+
+Append the value of /chosen/bootargs-append to the command line right after
+the standard /chosen/bootargs handling.
+
+Signed-off-by: zh8416 <zh8416@example.com>
+---
+ drivers/of/fdt.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+--- a/drivers/of/fdt.c
++++ b/drivers/of/fdt.c
+@@ -1123,7 +1123,10 @@ int __init early_init_dt_scan_chosen(char *cmdline)
+ 	/* Retrieve command line */
+ 	p = of_get_flat_dt_prop(node, "bootargs", &l);
+ 	if (p != NULL && l > 0)
+ 		strscpy(cmdline, p, min(l, COMMAND_LINE_SIZE));
++	p = of_get_flat_dt_prop(node, "bootargs-append", &l);
++	if (p != NULL && l > 0)
++		strlcat(cmdline, p, COMMAND_LINE_SIZE);
+ 
+ handle_cmdline:
+ 	/*
+--
+2.43.0

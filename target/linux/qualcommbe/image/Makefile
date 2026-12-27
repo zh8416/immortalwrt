@@ -1,6 +1,12 @@
 include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/image.mk
 
+# Linux 7.3 ships dtc 1.7.2 which removed the "graph_child_address" check;
+# passing -Wno-graph_child_address makes dtc fail with "Unrecognized check name".
+# Filter it out for this target only (other targets / 6.18 untouched).
+DTC_FLAGS := $(filter-out -Wno-graph_child_address,$(DTC_FLAGS))
+DTCO_FLAGS := $(filter-out -Wno-graph_child_address,$(DTCO_FLAGS))
+
 define Device/Default
 	PROFILES := Default
 	KERNEL_LOADADDR := 0x41000000
