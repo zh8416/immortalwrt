@@ -4,6 +4,8 @@
 name: 每日固件编译-none-7.3
 
 on:
+  push:
+    branches: [owrt-7.3]
   workflow_dispatch:
 
 permissions:
