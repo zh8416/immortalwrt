@@ -693,6 +693,10 @@ define KernelPackage/mppe
   SUBMENU:=$(NETWORK_SUPPORT_MENU)
   TITLE:=Microsoft PPP compression/encryption
   DEPENDS:=kmod-ppp +kmod-crypto-sha1
+  ifeq ($(KERNEL_PATCHVER),7.3)
+    # Linux 7.3 ppp_mppe.ko needs libarc4.ko shipped by kmod-crypto-manager
+    DEPENDS+=+kmod-crypto-manager
+  endif
   KCONFIG:=CONFIG_PPP_MPPE
   FILES:=$(LINUX_DIR)/drivers/net/ppp/ppp_mppe.ko
   AUTOLOAD:=$(call AutoProbe,ppp_mppe)
