@@ -1,0 +1,162 @@
+From: zh8416 <87938216+zh8416@users.noreply.github.com>
+Subject: [PATCH] net: ppe: add Direct Switch ABI header for Linux 7.3
+
+Linux 7.3 qualcommbe patchset does not include 0663-01 (net-ppe own
+direct-switch ring and queue transport), but ath12k backports 906 series
+requires <linux/soc/qcom/ppe-ds.h>. Extract the ABI header alone so
+the backports build against 7.3.11.
+
+---
+--- /dev/null
++++ b/include/linux/soc/qcom/ppe-ds.h
+@@ -0,0 +1,81 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_SOC_QCOM_PPE_DS_H
++#define _LINUX_SOC_QCOM_PPE_DS_H
++
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/types.h>
++
++struct qcom_ppe_ds;
++struct net_device;
++
++/* Buffer addresses must be mapped bidirectionally in the shared DMA domain.
++ * The WLAN owns buffers and cookies until both DMA engines have stopped.
++ */
++struct qcom_ppe_ds_buffer {
++	dma_addr_t addr;
++	u64 cookie;
++};
++
++/* Indices are descriptor indices, not WLAN SRNG word offsets. Callbacks run
++ * in atomic context and must not call back into this API or sleep.
++ */
++struct qcom_ppe_ds_ops {
++	int (*set_start_indices)(void *priv, u16 tcl_index, u16 reo_index);
++	u16 (*get_tcl_cons)(void *priv);
++	void (*set_tcl_prod)(void *priv, u16 index);
++	u16 (*get_reo_prod)(void *priv);
++	/* Request another bounded NAPI pass for unpublished WLAN entries. */
++	bool (*more_reo)(void *priv);
++	void (*set_reo_cons)(void *priv, u16 index);
++	unsigned int (*refill)(void *priv, struct qcom_ppe_ds_buffer *buffers,
++			       unsigned int count, unsigned int size);
++	void (*release)(void *priv, const u64 *cookies, unsigned int count);
++	void (*fault)(void *priv);
++};
++
++struct qcom_ppe_ds_config {
++	struct device *wlan_dev;
++	const struct qcom_ppe_ds_ops *ops;
++	void *priv;
++	dma_addr_t ppe2tcl;
++	dma_addr_t reo2ppe;
++	u16 ppe2tcl_count;
++	u16 reo2ppe_count;
++	u16 buffer_size;
++};
++
++/* Register/stop/unregister run in process context. Shared primary rings
++ * remain WLAN-owned. Registration never starts DMA. WLAN must disable peer
++ * routing before stop, and stop its own DMA before unregister/freeing rings.
++ * On a stop failure retain the handle, callbacks, rings and buffer mappings;
++ * a hardware reset is required before those resources can be reclaimed.
++ */
++struct qcom_ppe_ds *qcom_ppe_ds_register(const struct qcom_ppe_ds_config *cfg);
++/* Probe the supported transport in process context before allocating WLAN
++ * rings. Availability never starts DMA; register validates and pins it.
++ */
++bool qcom_ppe_ds_available(void);
++int qcom_ppe_ds_start(struct qcom_ppe_ds *ds);
++int qcom_ppe_ds_stop(struct qcom_ppe_ds *ds);
++int qcom_ppe_ds_unregister(struct qcom_ppe_ds *ds);
++/* Process-context, permanent callback/MMIO isolation after a failed stop.
++ * The caller must retain every DMA allocation; detach does not prove idle.
++ */
++void qcom_ppe_ds_detach(struct qcom_ppe_ds *ds);
++void qcom_ppe_ds_sync(struct qcom_ppe_ds *ds);
++/* Notify after publishing returned WLAN TX buffers, outside client locks
++ * and transport callbacks. Only a stalled refill is scheduled; DMA and
++ * descriptor ownership remain unchanged. The registered handle stays live.
++ */
++void qcom_ppe_ds_refill_ready(struct qcom_ppe_ds *ds);
++u16 qcom_ppe_ds_queue(struct qcom_ppe_ds *ds);
++/* Hold a VP reference while WLAN has a matching transmit-table entry.
++ * Allocation initially delivers to the CPU. Route to DS only after the
++ * WLAN table is ready; restore CPU delivery before removing that table.
++ */
++int qcom_ppe_ds_vp_alloc(struct qcom_ppe_ds *ds, struct net_device *dev);
++int qcom_ppe_ds_vp_route(struct qcom_ppe_ds *ds, int vp, bool direct);
++int qcom_ppe_ds_vp_free(struct qcom_ppe_ds *ds, int vp);
++
++#endif
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_ds_stub.c
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Placeholder for the Qualcomm PPE Direct Switch ABI on Linux 7.3.
++ *
++ * Linux 7.3 does not carry the 6.18 native PPE Direct Switch transport.
++ * Providing these symbols lets the ath12k backports compile while
++ * qcom_ppe_ds_available() keeps Direct Switch disabled at runtime;
++ * WLAN stays on the ordinary CPU datapath.
++ */
++#include <linux/errno.h>
++#include <linux/export.h>
++#include <linux/soc/qcom/ppe-ds.h>
++
++bool qcom_ppe_ds_available(void) { return false; }
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_available);
++
++struct qcom_ppe_ds *qcom_ppe_ds_register(const struct qcom_ppe_ds_config *cfg)
++{
++	return ERR_PTR(-EOPNOTSUPP);
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_register);
++
++int qcom_ppe_ds_start(struct qcom_ppe_ds *ds) { return -EOPNOTSUPP; }
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_start);
++
++int qcom_ppe_ds_stop(struct qcom_ppe_ds *ds) { return -EOPNOTSUPP; }
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_stop);
++
++int qcom_ppe_ds_unregister(struct qcom_ppe_ds *ds) { return -EOPNOTSUPP; }
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_unregister);
++
++void qcom_ppe_ds_detach(struct qcom_ppe_ds *ds) {}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_detach);
++
++void qcom_ppe_ds_sync(struct qcom_ppe_ds *ds) {}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_sync);
++
++void qcom_ppe_ds_refill_ready(struct qcom_ppe_ds *ds) {}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_refill_ready);
++
++u16 qcom_ppe_ds_queue(struct qcom_ppe_ds *ds) { return 0; }
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_queue);
++
++int qcom_ppe_ds_vp_alloc(struct qcom_ppe_ds *ds, struct net_device *dev)
++{
++	return -EOPNOTSUPP;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_alloc);
++
++int qcom_ppe_ds_vp_route(struct qcom_ppe_ds *ds, int vp, bool direct)
++{
++	return -EOPNOTSUPP;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_route);
++
++int qcom_ppe_ds_vp_free(struct qcom_ppe_ds *ds, int vp)
++{
++	return -EOPNOTSUPP;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_free);
++
+--- a/drivers/net/ethernet/qualcomm/ppe/Makefile
++++ b/drivers/net/ethernet/qualcomm/ppe/Makefile
+@@ -9,2 +9,3 @@ qcom-ppe-objs := ppe.o ppe_config.o ppe_debugfs.o ppe_port.o ppe_api.o
+ #EDMA
+ qcom-ppe-objs += edma.o edma_cfg_rx.o edma_cfg_tx.o edma_debugfs.o edma_port.o edma_rx.o edma_tx.o edma_ethtool.o
++qcom-ppe-objs += ppe_ds_stub.o
