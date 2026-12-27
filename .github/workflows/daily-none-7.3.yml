@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # ---------- 编译：3 个 target 组 × 本版本 ----------
+  # ---------- 编译：暂仅 BE7000+BE10000（AX1800 / AX3600 暂时注释） ----------
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -32,20 +32,20 @@ jobs:
             label: BE7000+BE10000
             variant: none
             packages: ""
-          - target: ax
-            board: qualcommax
-            subtarget: ipq60xx
-            devices: xiaomi_ax1800
-            label: AX1800
-            variant: none
-            packages: ""
-          - target: ax3600
-            board: qualcommax
-            subtarget: ipq807x
-            devices: xiaomi_ax3600
-            label: AX3600
-            variant: none
-            packages: ""
+#           - target: ax
+#             board: qualcommax
+#             subtarget: ipq60xx
+#             devices: xiaomi_ax1800
+#             label: AX1800
+#             variant: none
+#             packages: ""
+#           - target: ax3600
+#             board: qualcommax
+#             subtarget: ipq807x
+#             devices: xiaomi_ax3600
+#             label: AX3600
+#             variant: none
+#             packages: ""
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 4G
