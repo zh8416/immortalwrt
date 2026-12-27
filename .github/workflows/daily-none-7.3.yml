@@ -58,11 +58,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: owrt-7.3
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Ensure latest commit (after sync push)
         run: |
-          git fetch origin owrt-7.3
+          git fetch --depth=1 origin owrt-7.3
           git reset --hard origin/owrt-7.3
           echo "HEAD = $(git rev-parse HEAD)"
 
