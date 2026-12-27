@@ -83,8 +83,8 @@ define KernelPackage/crypto-blake2b
   DEPENDS:=+kmod-crypto-hash
   KCONFIG:=CONFIG_CRYPTO_BLAKE2B
   ifeq ($(KERNEL_PATCHVER),7.3)
-    FILES:=$(LINUX_DIR)/crypto/blake2b.ko
-    AUTOLOAD:=$(call AutoLoad,09,blake2b)
+    FILES:=$(LINUX_DIR)/crypto/blake2b.ko $(LINUX_DIR)/lib/crypto/libblake2b.ko
+    AUTOLOAD:=$(call AutoLoad,09,blake2b libblake2b)
   else
     FILES:=$(LINUX_DIR)/crypto/blake2b_generic.ko
     AUTOLOAD:=$(call AutoLoad,09,blake2b_generic)
@@ -896,8 +896,8 @@ define KernelPackage/crypto-sha3
   DEPENDS:=+kmod-crypto-hash
   KCONFIG:= CONFIG_CRYPTO_SHA3
   ifeq ($(KERNEL_PATCHVER),7.3)
-    FILES:=$(LINUX_DIR)/crypto/sha3.ko
-    AUTOLOAD:=$(call AutoLoad,09,sha3)
+    FILES:=$(LINUX_DIR)/crypto/sha3.ko $(LINUX_DIR)/lib/crypto/libsha3.ko
+    AUTOLOAD:=$(call AutoLoad,09,sha3 libsha3)
   else
     FILES:=$(LINUX_DIR)/crypto/sha3_generic.ko
     AUTOLOAD:=$(call AutoLoad,09,sha3_generic)
