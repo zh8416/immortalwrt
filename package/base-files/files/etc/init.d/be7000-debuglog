@@ -1,0 +1,58 @@
+#!/bin/sh /etc/rc.common
+# Persistent boot diagnostics for Xiaomi BE7000.
+# Writes ONLY to a dedicated UBI volume named "debuglog"; never falls back to
+# /dev/ubi0_0 (that is the kernel FIT volume and overwriting it breaks bootipq).
+# Read from U-Boot:
+#   ubi part fs
+#   ubi read 0x5f000000 debuglog
+#   md.b 5f000000 20000
+
+START=95
+
+find_debuglog_vol() {
+	local p name
+	for p in /sys/class/ubi/ubi0_*; do
+		[ -r "$p/name" ] || continue
+		name=$(cat "$p/name" 2>/dev/null)
+		[ "$name" = "debuglog" ] || continue
+		echo "/dev/${p##*/}"
+		return 0
+	done
+	return 1
+}
+
+start() {
+	local log=/tmp/be7000-debuglog.txt dev p
+	{
+		echo "=== BE7000 BOOT DIAG $(date -u) ==="
+		echo "=== KERNEL COMMAND LINE ==="
+		cat /proc/cmdline 2>/dev/null
+		echo "=== UBI VOLUMES ==="
+		ls -l /dev/ubi0* 2>/dev/null
+		for p in /sys/class/ubi/ubi0_*; do
+			[ -r "$p/name" ] && echo "$p: $(cat "$p/name")"
+		done
+		echo "=== DMESG ==="
+		dmesg 2>/dev/null
+		echo "=== IP ADDR ==="
+		ip addr 2>/dev/null
+		echo "=== IP LINK ==="
+		ip link 2>/dev/null
+		echo "=== IP ROUTE ==="
+		ip route 2>/dev/null
+		echo "=== SYSTEM LOG ==="
+		logread 2>/dev/null
+		echo "=== END ==="
+	} > "$log"
+
+	mkdir -p /root/be7000-diag
+	cp "$log" /root/be7000-diag/bootlog.txt 2>/dev/null
+
+	if dev=$(find_debuglog_vol); then
+		ubiupdatevol "$dev" "$log" 2>/dev/null && \
+			echo "be7000-debuglog: wrote $(wc -c < "$log") bytes to $dev" || \
+			echo "be7000-debuglog: failed to write $dev"
+	else
+		echo "be7000-debuglog: no dedicated debuglog volume, skipping UBI write"
+	fi
+}

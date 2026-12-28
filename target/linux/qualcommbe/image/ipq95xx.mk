@@ -159,6 +159,9 @@ define Device/xiaomi_be7000-common
 	DEVICE_FIT_BOOTARGS := ubi.mtd=rootfs ubi.block=0,rootfs root=/dev/ubiblock0_1 clk_ignore_unused loglevel=8
 	BLOCKSIZE := 128k
 	PAGESIZE := 2048
+	# Dedicated persistent boot-log UBI volume appended after rootfs_data.
+	# Never fall back to ubi0_0 (the kernel FIT volume) when writing logs.
+	UBINIZE_PARTS_AFTER := debuglog=
 	DEVICE_PACKAGES := kmod-ath11k-ahb kmod-usb-storage
 endef
 

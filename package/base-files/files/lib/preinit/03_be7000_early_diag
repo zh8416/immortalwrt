@@ -1,0 +1,32 @@
+#!/bin/sh
+# Very early boot diagnostics for Xiaomi BE7000.
+# Dump kernel log into the dedicated "debuglog" UBI volume during preinit,
+# before network and normal init scripts. Never touches ubi0_0 (kernel FIT).
+
+be7000_early_diag() {
+	local p name dev maj min
+	for p in /sys/class/ubi/ubi0_*; do
+		[ -r "$p/name" ] || continue
+		name=$(cat "$p/name" 2>/dev/null)
+		[ "$name" = "debuglog" ] || continue
+		dev="/dev/${p##*/}"
+		if [ ! -e "$dev" ] && [ -r "$p/dev" ]; then
+			IFS=: read -r maj min < "$p/dev"
+			mkdir -p /dev
+			mknod "$dev" c "$maj" "$min" 2>/dev/null
+		fi
+		[ -w "$dev" ] || return 0
+		{
+			echo "=== BE7000 EARLY DIAG $(date -u) ==="
+			echo "=== KERNEL COMMAND LINE ==="
+			cat /proc/cmdline 2>/dev/null
+			echo "=== DMESG ==="
+			dmesg 2>/dev/null
+			echo "=== END ==="
+		} > /tmp/be7000-earlylog.txt
+		ubiupdatevol "$dev" /tmp/be7000-earlylog.txt 2>/dev/null
+		return 0
+	done
+}
+
+boot_hook_add preinit_main be7000_early_diag
