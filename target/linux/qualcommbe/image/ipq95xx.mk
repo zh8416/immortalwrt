@@ -167,8 +167,6 @@ define Device/xiaomi_be7000
 	DEVICE_MODEL := BE7000
 	DEVICE_DTS := ipq9574-be7000
 	SOC := ipq9554
-	KERNEL_SIZE := 6400k
-	IMAGE_SIZE := 32116k
 	DEVICE_PACKAGES += ipq-wifi-xiaomi_be7000 \
 		luci-app-xiaomi-controller luci-i18n-xiaomi-controller-zh-cn
 	SUPPORTED_DEVICES += xiaomi,be7000
