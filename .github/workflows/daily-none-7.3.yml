@@ -155,6 +155,10 @@ jobs:
           echo "配置源: $CONFIG_FILE | target: $TARGET | 机型: $DEVICES | 版本: ${{ matrix.variant }}"
           cp "$CONFIG_FILE" .config
 
+          if [ "$TARGET" = "be" ]; then
+            sed -i 's/^CONFIG_KERNEL_PREEMPT_NONE=y$/# CONFIG_KERNEL_PREEMPT_NONE is not set/; s/^# CONFIG_KERNEL_PREEMPT is not set$/CONFIG_KERNEL_PREEMPT=y/' .config
+          fi
+
           if [ "$TARGET" = "ax" ] || [ "$TARGET" = "ax3600" ]; then
             case "$TARGET" in
               ax)     TPL=".github/targets/ax1800.target" ;;
