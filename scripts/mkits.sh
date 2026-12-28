@@ -21,6 +21,7 @@ usage() {
 	printf "\n\t-A ==> set architecture to 'arch'"
 	printf "\n\t-C ==> set compression type 'comp'"
 	printf "\n\t-c ==> set config name 'config'"
+	printf "\n\t-b ==> append bootargs to FIT bootargs"
 	printf "\n\t-a ==> set load address to 'addr' (hex)"
 	printf "\n\t-e ==> set entry point to 'entry' (hex)"
 	printf "\n\t-f ==> set device tree compatible string"
@@ -51,11 +52,12 @@ MULTI_DTB=
 DTOVERLAY=
 DTADDR=
 
-while getopts ":A:a:c:C:D:d:e:f:i:k:l:m:n:o:O:v:r:s:H:" OPTION
+while getopts ":A:a:b:c:C:D:d:e:f:i:k:l:m:n:o:O:v:r:s:H:" OPTION
 do
 	case $OPTION in
 		A ) ARCH=$OPTARG;;
 		a ) LOAD_ADDR=$OPTARG;;
+		b ) APPEND_BOOTARGS=$OPTARG;;
 		c ) CONFIG=$OPTARG;;
 		C ) COMPRESS=$OPTARG;;
 		D ) DEVICE=$OPTARG;;
@@ -255,12 +257,18 @@ else
 "
 fi
 
+APPEND_BOOTARGS_PROP=
+if [ -n "$APPEND_BOOTARGS" ]; then
+	APPEND_BOOTARGS_PROP="\tappend-bootargs = \"$APPEND_BOOTARGS\";"
+fi
+
 # Create a default, fully populated DTS file
 DATA="/dts-v1/;
 
 / {
 	description = \"${ARCH_UPPER} OpenWrt FIT (Flattened Image Tree)\";
 	#address-cells = <1>;
+	${APPEND_BOOTARGS_PROP}
 
 	images {
 		kernel${REFERENCE_CHAR}1 {

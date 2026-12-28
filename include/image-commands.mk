@@ -456,6 +456,7 @@ define Build/fit-its
 		$(if $(DEVICE_DTS_OVERLAY),$(foreach dtso,$(DEVICE_DTS_OVERLAY), -O $(dtso):$(KERNEL_BUILD_DIR)/image-$(dtso).dtbo)) \
 		$(if $(DEVICE_DTS_MULTI),$(foreach multi,$(DEVICE_DTS_MULTI), -m $(multi))) \
 		-c $(if $(DEVICE_DTS_CONFIG),$(DEVICE_DTS_CONFIG),"config-1") \
+		$(if $(DEVICE_FIT_BOOTARGS),-b "$(DEVICE_FIT_BOOTARGS)") \
 		-A $(LINUX_KARCH) -v $(LINUX_VERSION)
 endef
 

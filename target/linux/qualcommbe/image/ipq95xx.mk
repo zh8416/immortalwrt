@@ -156,6 +156,7 @@ define Device/xiaomi_be7000-common
 	$(call Device/UbiFit)
 	DEVICE_VENDOR := Xiaomi
 	DEVICE_DTS_CONFIG := config@al02-c6
+	DEVICE_FIT_BOOTARGS := ubi.mtd=rootfs ubi.block=0,rootfs root=/dev/ubiblock0_1 clk_ignore_unused loglevel=8
 	BLOCKSIZE := 128k
 	PAGESIZE := 2048
 	DEVICE_PACKAGES := kmod-ath11k-ahb kmod-usb-storage
