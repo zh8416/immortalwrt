@@ -2182,9 +2182,7 @@ define KernelPackage/qcom-ppe
   TITLE:=Qualcomm PPE ethernet controller
   KCONFIG:= CONFIG_QCOM_PPE
   FILES:=$(LINUX_DIR)/drivers/net/ethernet/qualcomm/ppe/qcom-ppe.ko
-  # Loaded explicitly by 05_be7000_ppe_delayed (preinit) at ~11-12s:
-  # too early (modules-boot.d) drops QCA8084 link after 4.3s, too late
-  # (procd modules.d, ~23s) loses U-Boot BaseR lock and never links up.
+  AUTOLOAD:=$(call AutoProbe,qcom-ppe)
 endef
 
 define KernelPackage/qcom-ppe/description
