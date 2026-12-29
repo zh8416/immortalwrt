@@ -156,7 +156,7 @@ define Device/xiaomi_be7000-common
 	$(call Device/UbiFit)
 	DEVICE_VENDOR := Xiaomi
 	DEVICE_DTS_CONFIG := config@al02-c6
-	DEVICE_FIT_BOOTARGS := ubi.mtd=rootfs ubi.block=0,rootfs root=/dev/ubiblock0_1 clk_ignore_unused loglevel=8
+	DEVICE_FIT_BOOTARGS := ubi.mtd=rootfs ubi.block=0,rootfs root=/dev/ubiblock0_1 clk_ignore_unused loglevel=8 qca808x.force_xpcs_redo=1
 	BLOCKSIZE := 128k
 	PAGESIZE := 2048
 	# Dedicated persistent boot-log UBI volume appended after rootfs_data.
