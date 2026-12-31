@@ -57,13 +57,13 @@ jobs:
       - name: Checkout latest owrt
         uses: actions/checkout@v4
         with:
-          ref: owrt-7.3
+          ref: ${{ github.ref_name }}
           fetch-depth: 1
 
       - name: Ensure latest commit (after sync push)
         run: |
-          git fetch --depth=1 origin owrt-7.3
-          git reset --hard origin/owrt-7.3
+          git fetch --depth=1 origin ${{ github.ref_name }}
+          git reset --hard origin/${{ github.ref_name }}
           echo "HEAD = $(git rev-parse HEAD)"
 
       - name: Cache source downloads (dl/)
