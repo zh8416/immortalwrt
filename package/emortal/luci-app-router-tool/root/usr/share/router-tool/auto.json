@@ -10,7 +10,7 @@
 		},
 		"qualcommbe": {
 			"network": { "packet_steering": "0" },
-			"firewall": { "flow_offloading": "1", "flow_offloading_hw": "1" }
+			"firewall": { "flow_offloading": "0", "flow_offloading_hw": "0" }
 		},
 		"airoha": {
 			"network": { "packet_steering": "0" },
