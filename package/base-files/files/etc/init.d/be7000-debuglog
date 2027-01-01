@@ -55,4 +55,26 @@ start() {
 	else
 		echo "be7000-debuglog: no dedicated debuglog volume, skipping UBI write"
 	fi
+
+	( sleep 45; late_collect "$log" "$dev"; sleep 45; late_collect "$log" "$dev"; sleep 45; late_collect "$log" "$dev" ) &
+}
+
+late_collect() {
+	local log="$1" dev="$2"
+	{
+		echo "=== BE7000 LATE DIAG $(date -u) ==="
+		echo "=== IP LINK ==="
+		ip -s link 2>/dev/null
+		echo "=== CARRIER ==="
+		for i in eth0 lan1 lan2 lan3 wan; do
+			[ -e "/sys/class/net/$i" ] && \
+				echo "$i: state=$(cat /sys/class/net/$i/operstate 2>/dev/null) carrier=$(cat /sys/class/net/$i/carrier 2>/dev/null)"
+		done
+		echo "=== DMESG TAIL ==="
+		dmesg 2>/dev/null | tail -n 150
+		echo "=== SYSTEM LOG TAIL ==="
+		logread 2>/dev/null | tail -n 80
+		echo "=== END LATE ==="
+	} >> "$log"
+	[ -n "$dev" ] && ubiupdatevol "$dev" "$log" 2>/dev/null
 }
