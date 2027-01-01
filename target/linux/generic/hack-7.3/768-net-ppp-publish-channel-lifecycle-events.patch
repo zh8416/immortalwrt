@@ -91,7 +91,7 @@ Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
  	spin_unlock(&pch->upl);
 +	mutex_unlock(&pn->all_ppp_mutex);
 +	if (!ret && first_channel)
-+		ppp_channel_notify(PPP_CHANNEL_CONNECT, ppp->dev);
++		ppp_channel_notify(PPP_CHANNEL_CONNECT, netdev_from_priv(ppp));
 +	mutex_unlock(&ppp->channel_event_mutex);
 +	return ret;
   out:
@@ -121,7 +121,7 @@ Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
  			wake_up_interruptible(&ppp->file.rwait);
  		ppp_unlock(ppp);
 +		if (last_channel)
-+			ppp_channel_notify(PPP_CHANNEL_DISCONNECT, ppp->dev);
++			ppp_channel_notify(PPP_CHANNEL_DISCONNECT, netdev_from_priv(ppp));
 +		mutex_unlock(&ppp->channel_event_mutex);
  		synchronize_net();
  		if (refcount_dec_and_test(&ppp->file.refcnt))
