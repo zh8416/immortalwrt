@@ -22,7 +22,7 @@ Subject: [PATCH] net: ppe: register Qualcomm PPE offload driver stack from 6.18
  	  process engine (PPE) available with IPQ SoC. The PPE includes
 --- a/drivers/net/ethernet/qualcomm/ppe/Makefile
 +++ b/drivers/net/ethernet/qualcomm/ppe/Makefile
-@@ -4,4 +4,8 @@
+@@ -4,4 +4,9 @@
  #
  
  obj-$(CONFIG_QCOM_PPE) += qcom-ppe.o
