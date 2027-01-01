@@ -346,13 +346,8 @@
 	status = "okay";
 };
 
-&q6_region {
-	reg = <0x0 0x4ab00000 0x0 0x3000000>;
-};
-
 &wifi0 {
 	qcom,calibration-variant = "Xiaomi-BE7000";
-	qcom,ath11k-fw-memory-mode = <1>;
 	nvmem-cells = <&macaddr_art_6 0>, <&caldata_art_1000>;
 	nvmem-cell-names = "mac-address", "calibration";
 };
