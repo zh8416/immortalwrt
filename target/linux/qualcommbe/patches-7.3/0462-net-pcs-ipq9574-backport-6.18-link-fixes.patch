@@ -1,0 +1,230 @@
+From: zh8416 <87938216+zh8416@users.noreply.github.com>
+Subject: [PATCH] net: pcs: ipq9574: backport 6.18 link bring-up fixes
+
+Port the 6.18 PCS driver link fixes to 7.3: select the UNIPHY clock
+before releasing XPCS on cold boot, advertise 10G only before first
+reset, keep negotiated speed on reopen, and fix 2500BASE-X MAC mode.
+
+--- a/drivers/net/pcs/pcs-qcom-ipq9574.c
++++ b/drivers/net/pcs/pcs-qcom-ipq9574.c
+@@ -149,6 +149,7 @@
+ 	struct clk *rx_clk;
+ 	/* TX clock from NSSCC to PCS MII */
+ 	struct clk *tx_clk;
++	bool usxgmii_initialized;
+ };
+ 
+ /* PCS private data */
+@@ -360,7 +361,12 @@
+ 		misc2 = PCS_MISC2_MODE_SGMII;
+ 		break;
+ 	case PHY_INTERFACE_MODE_2500BASEX:
+-		val = PCS_MODE_2500BASEX;
++		/* SSDK explicitly selects MAC mode for SGMII+ SFP ports.
++		 * Do not inherit the 1000BASE-X/SGMII personality from a
++		 * previously configured interface or from the bootloader.
++		 */
++		mask |= PCS_MODE_SGMII_MODE_MASK;
++		val = PCS_MODE_2500BASEX | PCS_MODE_SGMII_MODE_MAC;
+ 		misc2 = PCS_MISC2_MODE_SGMII_PLUS;
+ 		rate = 312500000;
+ 		break;
+@@ -457,11 +463,6 @@
+ 		goto err_clk;
+ 	}
+ 
+-	/* Re-enable the port clocks disabled at entry */
+-	ret = ipq_pcs_restore_port_clks(qpcs, interface);
+-	if (ret)
+-		return ret;
+-
+ 	qpcs->interface = interface;
+ 
+ 	/* The clock output register is only writable after PLL reset
+@@ -473,7 +474,7 @@
+ 				      PCS_CLKOUT_50M_25M_EN |
+ 				      PCS_CLKOUT_50M_DIV2_SEL);
+ 		if (ret)
+-			return ret;
++			goto err_clk;
+ 	}
+ 
+ 	/* Configure the RX and TX clock to NSSCC as 125M or 312.5M based
+@@ -482,15 +483,34 @@
+ 	ret = clk_set_rate(qpcs->rx_hw.clk, rate);
+ 	if (ret) {
+ 		dev_err(qpcs->dev, "Failed to set RX clock rate\n");
+-		return ret;
++		goto err_clk;
+ 	}
+ 
+ 	ret = clk_set_rate(qpcs->tx_hw.clk, rate);
+ 	if (ret) {
+ 		dev_err(qpcs->dev, "Failed to set TX clock rate\n");
+-		return ret;
++		goto err_clk;
++	}
++
++	/* Select the UNIPHY clock before releasing XPCS. On a cold boot
++	 * NSSCC may still select its 24MHz XO parent. Waiting for MAC link-up
++	 * to select the parent leaves the initial in-band exchange unclocked.
++	 */
++	if (interface == PHY_INTERFACE_MODE_USXGMII && qpcs->qpcs_mii[0]) {
++		ret = clk_set_rate(qpcs->qpcs_mii[0]->rx_clk, rate);
++		if (ret)
++			goto err_clk;
++
++		ret = clk_set_rate(qpcs->qpcs_mii[0]->tx_clk, rate);
++		if (ret)
++			goto err_clk;
+ 	}
+ 
++	/* Re-enable the port clocks disabled at entry. */
++	ret = ipq_pcs_restore_port_clks(qpcs, interface);
++	if (ret)
++		return ret;
++
+ 	/* Deassert XPCS */
+ 	if (xpcs_mode)
+ 		reset_control_deassert(qpcs->xpcs_rstc);
+@@ -541,7 +561,7 @@
+ 				  phy_interface_t interface)
+ {
+ 	unsigned int reg, val;
+-	int ret;
++	int i, ret;
+ 
+ 	/* Configure the XPCS for USXGMII mode if required */
+ 	if (qpcs->interface != interface) {
+@@ -549,6 +569,11 @@
+ 		if (ret)
+ 			return ret;
+ 
++		/* A shared XPCS reset invalidates every channel's setup. */
++		for (i = 0; i < PCS_MAX_MII_NRS; i++)
++			if (qpcs->qpcs_mii[i])
++				qpcs->qpcs_mii[i]->usxgmii_initialized = false;
++
+ 		/* Best-effort wait for the receiver to link before enabling
+ 		 * adaptation; the PHY SerDes may only come up later.
+ 		 */
+@@ -596,10 +621,21 @@
+ 		return ret;
+ 
+ 	reg = (index == 0) ? XPCS_MII_CTRL : XPCS_MII1_CTRL(index);
+-	/* Advertise 10G/full while AN runs; link-up applies the result */
+-	return regmap_update_bits(qpcs->regmap, reg,
+-				  XPCS_MII_AN_EN | XPCS_SPEED_MASK | XPCS_DUPLEX_FULL,
+-				  XPCS_MII_AN_EN | XPCS_SPEED_10000 | XPCS_DUPLEX_FULL);
++	/* Advertise 10G only after reset. Reopening a channel must retain
++	 * its negotiated rate: overwriting 1G with 10G can latch link down
++	 * until link-up, while link-up itself waits for the PCS link bit.
++	 */
++	if (!qpcs->qpcs_mii[index]->usxgmii_initialized) {
++		ret = regmap_update_bits(qpcs->regmap, reg, XPCS_SPEED_MASK,
++					 XPCS_SPEED_10000);
++		if (ret)
++			return ret;
++	}
++	ret = regmap_set_bits(qpcs->regmap, reg,
++			      XPCS_MII_AN_EN | XPCS_DUPLEX_FULL);
++	if (!ret)
++		qpcs->qpcs_mii[index]->usxgmii_initialized = true;
++	return ret;
+ }
+ 
+ static int ipq_pcs_config_10gbaser(struct ipq_pcs *qpcs)
+@@ -818,7 +854,20 @@
+ 	case PHY_INTERFACE_MODE_SGMII:
+ 	case PHY_INTERFACE_MODE_QSGMII:
+ 	case PHY_INTERFACE_MODE_PSGMII:
++		ipq_pcs_get_state_sgmii(qpcs, index, state);
++		break;
+ 	case PHY_INTERFACE_MODE_1000BASEX:
++		/* Without in-band negotiation, the module's LOS signal gates
++		 * phylink. The PCS status bit does not track a forced Base-X
++		 * SFP host connection on this hardware.
++		 */
++		if (neg_mode == PHYLINK_PCS_NEG_INBAND_DISABLED) {
++			state->link = true;
++			state->speed = SPEED_1000;
++			state->duplex = DUPLEX_FULL;
++			state->pause |= MLO_PAUSE_TXRX_MASK;
++			break;
++		}
+ 		/* SGMII and 1000BASEX in-band autoneg word format are decoded
+ 		 * by PCS hardware and both placed to the same status register.
+ 		 */
+@@ -879,6 +928,43 @@
+ 	/* Currently not used */
+ }
+ 
++static unsigned long ipq_pcs_mii_clk_rate_get(phy_interface_t interface,
++					       int speed)
++{
++	if (interface != PHY_INTERFACE_MODE_USXGMII &&
++	    interface != PHY_INTERFACE_MODE_10G_QXGMII)
++		return 0;
++
++	switch (speed) {
++	case SPEED_10:
++		return 1250000;
++	case SPEED_100:
++		return 12500000;
++	case SPEED_1000:
++		return 125000000;
++	case SPEED_2500:
++		return 78125000;
++	case SPEED_5000:
++		return 156250000;
++	case SPEED_10000:
++		return 312500000;
++	default:
++		return 0;
++	}
++}
++
++static int ipq_pcs_mii_clk_set_rate(struct ipq_pcs_mii *qpcs_mii,
++				    phy_interface_t interface, int speed)
++{
++	unsigned long rate = ipq_pcs_mii_clk_rate_get(interface, speed);
++
++	if (!rate)
++		return 0;
++
++	return clk_set_rate(qpcs_mii->rx_clk, rate) ?:
++	       clk_set_rate(qpcs_mii->tx_clk, rate);
++}
++
+ static void ipq_pcs_link_up(struct phylink_pcs *pcs,
+ 			    unsigned int neg_mode,
+ 			    phy_interface_t interface,
+@@ -889,6 +975,12 @@
+ 	int index = qpcs_mii->index;
+ 	int ret;
+ 
++	if (of_device_is_compatible(qpcs->dev->of_node, "qcom,ipq5332-pcs")) {
++		ret = ipq_pcs_mii_clk_set_rate(qpcs_mii, interface, speed);
++		if (ret)
++			goto err;
++	}
++
+ 	switch (interface) {
+ 	case PHY_INTERFACE_MODE_SGMII:
+ 	case PHY_INTERFACE_MODE_QSGMII:
+@@ -911,6 +1003,7 @@
+ 		return;
+ 	}
+ 
++err:
+ 	if (ret)
+ 		dev_err(qpcs->dev, "PCS link up fail for interface %s\n",
+ 			phy_modes(interface));
+@@ -1197,6 +1290,7 @@
+ }
+ 
+ static const struct of_device_id ipq9574_pcs_of_mtable[] = {
++	{ .compatible = "qcom,ipq5332-pcs" },
+ 	{ .compatible = "qcom,ipq9574-pcs" },
+ 	{ /* sentinel */ },
+ };
