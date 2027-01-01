@@ -168,7 +168,7 @@ endef
 define Device/xiaomi_be7000
 	$(call Device/xiaomi_be7000-common)
 	DEVICE_MODEL := BE7000
-	DEVICE_DTS := ipq9574-be7000
+	DEVICE_DTS := ipq9554-be7000
 	SOC := ipq9554
 	DEVICE_PACKAGES += ipq-wifi-xiaomi_be7000 \
 		luci-app-xiaomi-controller luci-i18n-xiaomi-controller-zh-cn
