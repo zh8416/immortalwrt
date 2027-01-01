@@ -56,7 +56,7 @@ start() {
 		echo "be7000-debuglog: no dedicated debuglog volume, skipping UBI write"
 	fi
 
-	( sleep 45; late_collect "$log" "$dev"; sleep 45; late_collect "$log" "$dev"; sleep 45; late_collect "$log" "$dev" ) &
+	( sleep 45; late_collect "$log" "$dev"; sleep 45; late_collect "$log" "$dev"; sleep 45; late_collect "$log" "$dev"; sleep 60; late_collect "$log" "$dev"; sleep 60; late_collect "$log" "$dev" ) &
 }
 
 late_collect() {
@@ -74,6 +74,17 @@ late_collect() {
 		dmesg 2>/dev/null | tail -n 150
 		echo "=== SYSTEM LOG TAIL ==="
 		logread 2>/dev/null | tail -n 80
+		echo "=== LISTENING PORTS ==="
+		ss -lntp 2>/dev/null | head -n 30
+		echo "=== UBUS SERVICES ==="
+		ubus call service list '{"name":"uhttpd"}' 2>&1 | head -c 400; echo
+		ubus call service list '{"name":"dropbear"}' 2>&1 | head -c 400; echo
+		echo "=== PROCESSES ==="
+		ps w 2>/dev/null | head -n 40
+		echo "=== FIREWALL DEFAULTS ==="
+		uci show firewall 2>/dev/null | grep -E 'flow|fullcone|input|forward' | head -n 12
+		echo "=== NFT TABLES ==="
+		nft list tables 2>&1 | head -n 10
 		echo "=== END LATE ==="
 	} >> "$log"
 	[ -n "$dev" ] && ubiupdatevol "$dev" "$log" 2>/dev/null
