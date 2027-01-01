@@ -8,7 +8,22 @@ awk -F '[[:space:]]*:[[:space:]]*' -v target="$DISTRIB_TARGET" '
 	$1 == "physical id" { socket = $2 }
 	$1 == "core id" { cores[socket ":" $2] = 1 }
 	$1 == "cpu MHz" && !mhz { mhz = $2 }
+	$1 == "CPU part" && !part { part = $2 }
 	END {
+		if (!model) {
+			if (part == "0xd03") model = "Cortex-A53"
+			else if (part == "0xd05") model = "Cortex-A55"
+			else if (part == "0xd07") model = "Cortex-A57"
+			else if (part == "0xd08") model = "Cortex-A72"
+			else if (part == "0xd09") model = "Cortex-A73"
+			else if (part == "0xd0b") model = "Cortex-A76"
+			else if (part == "0xd0c") model = "Neoverse N1"
+			else if (part == "0xd40") model = "Neoverse V1"
+			else if (part == "0xd41") model = "Cortex-A78"
+			else if (part == "0xd44") model = "Cortex-X1"
+			else if (part == "0xd49") model = "Neoverse N2"
+			else model = "ARMv8 Processor"
+		}
 		printf "%s x ", model ? model : "?"
 		if (target ~ /^x86\//) {
 			for (c in cores) n++
