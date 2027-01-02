@@ -347,7 +347,7 @@ jobs:
             "repos/${GITHUB_REPOSITORY}/tags?per_page=100" --jq '.[].name' > tags.txt 2>/dev/null || : > tags.txt
           gh api --paginate -H "Accept: application/vnd.github+json" \
             "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name' > reltags.txt 2>/dev/null || : > reltags.txt
-          MAX=$(cat tags.txt reltags.txt 2>/dev/null | grep -oE "^v${DATE//./\\.}\\.[0-9]+-" | grep -oE '[0-9]+-$' | tr -d '-' | sort -n | tail -n1)
+          MAX=$(cat tags.txt reltags.txt 2>/dev/null | grep -oE "^v${DATE//./\\.}\\.[0-9]+-" | grep -oE '[0-9]+-$' | tr -d '-' | sort -n | tail -n1 || true)
           if [ -n "$MAX" ]; then n=$((10#$MAX + 1)); else n=1; fi
           NUM=$(printf '%02d' "$n")
           TAG="${PREFIX}${NUM}-be7000-7.3-test"
