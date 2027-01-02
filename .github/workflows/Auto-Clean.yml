@@ -10,9 +10,11 @@ on:
   #   - cron: '0 3 * * *'
   workflow_dispatch:
 
-# Release 清理策略（与 OpenWRT-CI 同款）：Auto-Clean 只保留最新 12 条自动编译 Release（同步删对应 tag），
-# 不删除历史 workflow 运行记录；四个「每日固件编译」各发 1 条，故每轮编译后自动编译 Release 最多 16 条。
-# 无论一天执行几轮，每轮编译前都会先清回 12 条，不会累积超过 16 条。
+# Release 清理策略：
+#  - owrt 分支四个「每日固件编译」工作流：仅保留最新两套（4 版本 × 2 轮 = 8 个）Release，同步删除对应 tag；
+#  - 7.3 测试固件工作流（5-编译7.3测试固件）：仅保留最新 1 个 Release，同步删除对应 tag；
+#  - 更早的上述 Release 直接删除；其它 Release（如 v1.0.x、backup/手动发布）不动。
+# 不删除历史 workflow 运行记录。
 permissions:
   actions: write
   contents: write
@@ -142,17 +144,48 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # ---------- Release 清理：保留最新 12 条自动编译 Release（同步删 tag），不动 workflow 历史 ----------
+  # ---------- Release 清理：owrt 保留最近两套（8 个），7.3 测试固件保留最新 1 个 ----------
   clean_releases:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Delete old Releases (keep newest 12)
-        uses: ophub/delete-releases-workflows@main
-        with:
-          gh_token: ${{ secrets.GITHUB_TOKEN }}
-          delete_releases: true
-          releases_keep_latest: 12
-          releases_keep_keyword: v1.0./backup/
-          delete_tags: true
-          delete_workflows: false
+      - name: Delete old Releases (keep 8 owrt + 1 7.3 test)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api --paginate -H "Accept: application/vnd.github+json" \
+            "repos/$REPO/releases?per_page=100" \
+            --jq '.[] | [.id, .tag_name, (.name // ""), .created_at] | @tsv' > releases.tsv || true
+          if [ ! -s releases.tsv ]; then echo "没有 Release，跳过"; exit 0; fi
+
+          python3 - <<'PYEOF' > delete-list.tsv
+          import re, sys
+          owrt_re = re.compile(r'^v\d+\.\d+\.\d+\.\d+-(openclash|honk|all|none)$')
+          test_re = re.compile(r'^v\d+\.\d+\.\d+\.\d+-be7000-7\.3-test$')
+          rows = []
+          for line in open('releases.tsv', encoding='utf-8'):
+              parts = line.rstrip('\n').split('\t')
+              if len(parts) < 4:
+                  continue
+              rows.append((parts[3], parts[0], parts[1]))  # (created_at, id, tag)
+          owrt = sorted([r for r in rows if owrt_re.match(r[2])], reverse=True)
+          test = sorted([r for r in rows if test_re.match(r[2])], reverse=True)
+          for _, rid, tag in owrt[8:]:
+              print(f"{rid}\t{tag}\towrt")
+          for _, rid, tag in test[1:]:
+              print(f"{rid}\t{tag}\t7.3-test")
+          print(f"owrt Release 共 {len(owrt)} 个（保留 8），7.3 测试 Release 共 {len(test)} 个（保留 1）", file=sys.stderr)
+          PYEOF
+
+          if [ -s delete-list.tsv ]; then
+            while IFS=$'\t' read -r id tag kind; do
+              [ -n "$id" ] || continue
+              echo "删除旧 Release: [$kind] $tag (id=$id)"
+              gh api -X DELETE "repos/$REPO/releases/$id" >/dev/null 2>&1 || true
+              gh api -X DELETE "repos/$REPO/git/refs/tags/$tag" >/dev/null 2>&1 || true
+            done < delete-list.tsv
+          else
+            echo "没有需要删除的 Release"
+          fi
