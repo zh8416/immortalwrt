@@ -270,7 +270,7 @@ ifneq ($(CONFIG_USE_APK),)
 	sed -i '/pon_drivers/d' $(1)/etc/apk/repositories.d/distfeeds.list
 	sed -i '/pon_userspace/d' $(1)/etc/apk/repositories.d/distfeeds.list
 	# --- 以下为自定义修改：把官方域名全部替换为你确认能用的加速镜像域名 ---
-	sed -i 's|https://downloads.immortalwrt.org|https://mirrors.vsean.net/openwrt|g' $(1)/etc/apk/repositories.d/distfeeds.list
+	sed -i 's|https://downloads.immortalwrt.org|https://mirrors.pku.edu.cn/immortalwrt|g' $(1)/etc/apk/repositories.d/distfeeds.list
 	# --- 以下为自定义修改：将第三方源直接追加到 distfeeds.list 的末尾 ---
 	echo "https://down.dllkids.xyz/openwrt-feed/25.12/aarch64_cortex-a53/packages.adb" >> $(1)/etc/apk/repositories.d/distfeeds.list
 
