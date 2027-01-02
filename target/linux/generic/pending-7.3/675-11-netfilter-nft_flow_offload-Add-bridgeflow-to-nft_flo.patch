@@ -20,6 +20,10 @@ Refresh against the Linux 6.18 application point without changing behavior.
 
 Signed-off-by: Bohdan Chubuk <chbgdn@gmail.com>
 Signed-off-by: ViKing <viking.yfy@qq.com>
+
+[7.3 adaptation] struct nft_forward_info has a single "dev" field and
+flow_offload_tuple.out.hw_ifidx is consolidated into ifidx; use dst_dev
+for iifidx and info.dev for out.ifidx.
 ---
 --- a/include/net/netfilter/nf_flow_table.h
 +++ b/include/net/netfilter/nf_flow_table.h
@@ -103,10 +107,10 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
 +	nft_dev_path_info(&stack, &info, dst_ha, &ft->data);
 +
-+	if (!info.indev || info.indev != dst_dev)
++	if (!info.dev)
 +		return -1;
 +
-+	th[!dir].tuple.iifidx = info.indev->ifindex;
++	th[!dir].tuple.iifidx = dst_dev->ifindex;
 +	for (i = info.num_encaps - 1; i >= 0; i--) {
 +		th[!dir].tuple.encap[j].id = info.encap[i].id;
 +		th[!dir].tuple.encap[j].proto = info.encap[i].proto;
@@ -119,7 +123,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	th[dir].tuple.mtu = dst_dev->mtu;
 +	ether_addr_copy(th[dir].tuple.out.h_source, src_ha);
 +	ether_addr_copy(th[dir].tuple.out.h_dest, dst_ha);
-+	th[dir].tuple.out.ifidx = info.outdev->ifindex;
++	th[dir].tuple.out.ifidx = info.dev->ifindex;
 +	th[dir].tuple.xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
 +
 +	return 0;
