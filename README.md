@@ -36,7 +36,7 @@
 - 7.3 内核模块路径/依赖适配（`raid6_pq`、`polynomial`、`libdes`/`libmd5`/`libarc4`、DMA-BUF 等）。
 - BE7000 无线默认脚本（`16_be7000_wireless` / `be7000-wireless-defaults`）：默认 2.4G HE40 + 5G EHT80、区域取 bdata，第三射频默认禁用。
 - 诊断与显示：`debuglog` UBI 卷及启动日志采集脚本；`autocore` 修复 arm64 CPU 型号显示（CPU part → Cortex-A73）；`luci-app-router-tool` 补充接口/端口流量/无线设置集成补丁。
-- BE10000 设备支持（`ipq9570-be10000.dts`、`ipq-wifi-xiaomi_be10000`、board 脚本、风扇/氛围灯页面）已在分支内，并规划对应测试构建工作流（见下）。
+- BE10000 设备支持（`ipq9570-be10000.dts`、`ipq-wifi-xiaomi_be10000`、board 脚本、风扇/氛围灯页面）已在分支内，并配套对应测试构建工作流（见下）。
 
 ## 三、固件产出与工作流
 
@@ -54,7 +54,7 @@ flowchart LR
 |---|---|---|---|---|
 | 每日固件编译-none / openclash / honk / all | `owrt` | 每日自动 / 手动 | 小米 BE7000、BE10000、AX1800、AX3600-stock | 每个工作流各发 1 个 Release，tag `vYYYY.MM.DD.NN-<版本>`，标题 `vYYYY.MM.DD.NN 每日固件编译-<版本>` |
 | 5-编译7.3测试固件 | `owrt-7.3` | 每日自动 / 手动 | 小米 BE7000 | `none` + `all` 两版合并到 1 个 Release，tag `...-be7000-7.3-test`，标题 `vYYYY.MM.DD.NN-小米BE7000-7.3测试固件` |
-| 6-编译7.3测试固件-BE10000（新增） | `owrt-7.3` | 每日自动 / 手动 | 小米 BE10000 | `none` + `all` 同 Release，tag `...-be10000-7.3-test`，标题 `vYYYY.MM.DD.NN-小米BE10000-7.3测试固件` |
+| 6-编译7.3测试固件-BE10000 | `owrt-7.3` | 每日自动 / 手动 | 小米 BE10000 | `none` + `all` 同 Release，tag `...-be10000-7.3-test`，标题 `vYYYY.MM.DD.NN-小米BE10000-7.3测试固件` |
 | 1 - 编译固件 | 触发分支 | 仅手动 | 复选框多选 BE7000 / BE10000 / AX1800 / AX3600，或 `all_devices` 全选 | 自选 `config_file` 与额外软件包；仅 Artifacts（`build-<target>`），不发 Release |
 | 2 - 每日四版本编译（手动兜底） | 触发分支 | 仅手动应急 | 四机型 | 旧版合并工作流，作为每日四工作流的手动备份 |
 | 2 - 编译单独软件包 | `owrt` + `owrt-ZHrgb-a73` | 仅手动 | a53 / a73 架构 | 输入单个包名，仅 Artifacts |
