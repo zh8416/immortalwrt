@@ -553,3 +553,25 @@
 	nvmem-cells = <&macaddr_art_6 3>;
 	nvmem-cell-names = "mac-address";
 };
+
+&{/reserved-memory} {
+	/* BE10000 boot diagnosis: persistent console/panic log buffer.
+	 * Read after warm reset via U-Boot: md.b 5f000000 20000
+	 */
+	ramoops@5f000000 {
+		compatible = "ramoops";
+		reg = <0x0 0x5f000000 0x0 0x20000>;
+		record-size = <0x4000>;
+		console-size = <0x10000>;
+		ftrace-size = <0x0>;
+		pmsg-size = <0x0>;
+		no-map;
+	};
+};
+
+/* Reset the board if early boot hangs before userspace opens the watchdog. */
+&watchdog {
+	qcom,early-boot-watchdog;
+	timeout-sec = <32>;
+	status = "okay";
+};
