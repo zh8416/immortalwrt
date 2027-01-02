@@ -77,9 +77,9 @@ needed by the 6.18 PPE driver stack. TBF limit comes from 775.
 +int dev_ip6_tnl_flow_offload(struct net_device *dev,
 +			     const struct ip6_tnl_flow_offload_key *key,
 +			     struct ip6_tnl_flow_offload_info *info);
+ int dev_fill_bridge_path(struct net_device_path_ctx *ctx,
+ 			 struct net_device_path_stack *stack);
  int dev_fill_forward_path(struct net_device_path_ctx *ctx,
- 			  struct net_device_path_stack *stack);
- void dev_fill_forward_path_release(struct net_device_path_stack *stack);
 --- a/net/core/dev.c
 +++ b/net/core/dev.c
 @@ -742,6 +742,14 @@
