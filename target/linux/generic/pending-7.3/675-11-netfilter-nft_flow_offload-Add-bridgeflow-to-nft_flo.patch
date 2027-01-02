@@ -105,7 +105,7 @@ for iifidx and info.dev for out.ifidx.
 +	if (dev_fill_bridge_path(&ctx, &stack) < 0)
 +		return -1;
 +
-+	nft_dev_path_info(&stack, &info, dst_ha, &ft->data);
++	nft_dev_path_info(&stack, &info, dst_ha, ft);
 +
 +	if (!info.dev)
 +		return -1;
